@@ -2,4 +2,4 @@ bin/
 freecode2api-data.json
 freecode2api-data.json.tmp
 *.exe
-freecode.sh.har
+*.har
