@@ -26,6 +26,14 @@ type fakeUpstream struct {
 	// failFirst 让前 N 次推理返回 500（测试失败换号）。
 	failFirst int
 	infCalls  int
+	// forbidCode 非空时推理返回 403 且该错误码。
+	forbidCode string
+}
+
+func (f *fakeUpstream) forbid() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.forbidCode
 }
 
 func (f *fakeUpstream) handler() http.Handler {
@@ -81,6 +89,12 @@ func (f *fakeUpstream) handler() http.Handler {
 			w.Header().Set("content-type", "application/json")
 			w.WriteHeader(500)
 			_, _ = w.Write([]byte(`{"type":"error","error":{"type":"api_error","message":"boom"}}`))
+			return
+		}
+		if code := f.forbid(); code != "" {
+			w.Header().Set("content-type", "application/json")
+			w.WriteHeader(403)
+			_, _ = w.Write([]byte(`{"type":"error","error":{"type":"api_error","message":"nope"},"code":"` + code + `"}`))
 			return
 		}
 		stream, _ := payload["stream"].(bool)
@@ -744,5 +758,45 @@ func TestPoolSkipsAccountWithCoolingProxy(t *testing.T) {
 	h.srv.proxies.report(accounts[0].Proxy, nil)
 	if h.srv.proxies.cooling(accounts[0].Proxy) {
 		t.Fatal("出口成功后应解除冷却")
+	}
+}
+
+func TestExitLevelForbiddenKeepsAccount(t *testing.T) {
+	proxyURL, _ := newRecordingProxy(t)
+	h := newHarness(t, 1)
+	acct := h.store.Accounts()[0]
+	if err := h.store.UpdateAccount(acct.ID, func(a *store.Account) bool { a.Proxy = proxyURL; return true }); err != nil {
+		t.Fatalf("绑定出口失败: %v", err)
+	}
+	h.upstream.forbidCode = "vpn_blocked"
+
+	resp := h.do(t, http.MethodPost, "/v1/chat/completions",
+		`{"model":"free","messages":[{"role":"user","content":"hi"}]}`)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("上游 403 应透传 403，得到 %d: %s", resp.StatusCode, readBody(t, resp))
+	}
+	got, _ := h.store.Account(acct.ID)
+	if got.Blocked {
+		t.Fatal("出口被判 VPN 不应把账号标为封禁")
+	}
+	if !h.srv.proxies.cooling(proxyURL) {
+		t.Fatal("被判 VPN 的出口应进入冷却")
+	}
+}
+
+func TestAccountLevelForbiddenBlocksAccount(t *testing.T) {
+	h := newHarness(t, 1)
+	h.upstream.forbidCode = "social_login_required"
+	resp := h.do(t, http.MethodPost, "/v1/chat/completions",
+		`{"model":"free","messages":[{"role":"user","content":"hi"}]}`)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("应透传 403，得到 %d", resp.StatusCode)
+	}
+	acct := h.store.Accounts()[0]
+	if !acct.Blocked {
+		t.Fatal("账号级 403 应把账号标为封禁")
+	}
+	if acct.BlockReason == "" {
+		t.Fatal("封禁原因未记录")
 	}
 }

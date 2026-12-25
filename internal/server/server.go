@@ -168,9 +168,8 @@ func (s *Server) upstreamCall(fn func(acct *store.Account) (*http.Response, erro
 		// 拿到上游响应说明出口是通的。
 		s.proxies.report(acct.Proxy, nil)
 		switch {
-		case httpErr.Status == http.StatusUnauthorized ||
-			(httpErr.Status == http.StatusForbidden && httpErr.Code != "device_verification_required" && httpErr.Code != "session_busy"):
-			// 凭据失效 / 账号被策略拒绝：标为封禁，后续不再选用。
+		case httpErr.Status == http.StatusUnauthorized || isAccountLevelForbidden(httpErr):
+			// 凭据失效 / 账号自身被策略拒绝：标为封禁，后续不再选用。
 			s.Pool.Block(acct.ID, httpErr.Error())
 			_ = s.Store.UpdateAccount(acct.ID, func(a *store.Account) bool {
 				if a.Blocked && a.BlockReason == httpErr.Error() {
@@ -178,6 +177,18 @@ func (s *Server) upstreamCall(fn func(acct *store.Account) (*http.Response, erro
 				}
 				a.Blocked = true
 				a.BlockReason = httpErr.Error()
+				a.LastError = httpErr.Error()
+				return true
+			})
+		case isExitLevelForbidden(httpErr):
+			// 出口 IP 被上游判为 VPN / 路由不支持：坏的是出口，不是账号。
+			// 冷却这条出口并换号，账号保持可用（换条出口就行）。
+			s.proxies.report(acct.Proxy, httpErr)
+			s.Pool.Note(acct.ID, httpErr.Error())
+			_ = s.Store.UpdateAccount(acct.ID, func(a *store.Account) bool {
+				if a.LastError == httpErr.Error() {
+					return false
+				}
 				a.LastError = httpErr.Error()
 				return true
 			})
@@ -200,6 +211,36 @@ func (s *Server) upstreamCall(fn func(acct *store.Account) (*http.Response, erro
 		return nil, nil, lastErr
 	}
 	return nil, nil, errNoAccount
+}
+
+// isAccountLevelForbidden 判定 403 是否属于「账号本身不行」（凭据 / 封号 / 策略），
+// 这类才把账号标为封禁终态；其余 403 一律按出口或容量问题处理（换出口 / 换号重试）。
+func isAccountLevelForbidden(e *freecode.HTTPError) bool {
+	if e == nil || e.Status != http.StatusForbidden {
+		return false
+	}
+	switch e.Code {
+	case "social_login_required", "account_blocked", "account_suspended",
+		"account_disabled", "email_not_verified", "authentication_required":
+		return true
+	}
+	return false
+}
+
+// isExitLevelForbidden 判定 403 是否属于出口 IP 的问题（VPN 判定 / 区域或模型路由不支持）。
+// 换一条出口即可恢复，所以只冷却出口、不封账号。
+func isExitLevelForbidden(e *freecode.HTTPError) bool {
+	if e == nil || e.Status != http.StatusForbidden {
+		return false
+	}
+	switch e.Code {
+	case "vpn_blocked", "proxy_blocked", "ip_blocked", "region_blocked",
+		"unsupported_region", "unsupported_model_route", "session_busy",
+		"device_verification_required":
+		return true
+	}
+	// 未知 403：先按出口问题处理（宁可换出口，也不误封可用账号）。
+	return e.Code != "social_login_required"
 }
 
 func retryAfterDuration(resp *http.Response, fallback time.Duration) time.Duration {
