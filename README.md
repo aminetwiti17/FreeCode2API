@@ -36,7 +36,7 @@
 | 出口代理池 | 按账号绑出口（轮询分配）、出口健康冷却、CONNECT/SOCKS5 预检（缓存+去重）、按出口分桶复用 `http.Client` |
 | 账号接入 | 设备登录（控制台一键）、`/api/accounts/desktop-import` 导入桌面端明文凭据 |
 | 模型目录 | 上游 `/api/workspace/funded-models` 缓存 10 分钟，`/v1/models` 输出 |
-| 控制台 | 内嵌单页 UI：账号 / 模型 / 密钥 / 请求日志 |
+| 控制台 | 内嵌单页 UI（对齐 DeepAICode2API）：侧边栏六页签（概览 / 账号池 / 出口代理 / 密钥 / 日志 / 设置）、KPI 卡、运行健康、深浅主题、行内操作菜单、原生对话框、CSP 严格无内联脚本 |
 | 安全 | 下游 API 密钥、管理口令、同源写保护、状态文件 0600 |
 
 ## 快速开始
@@ -241,7 +241,7 @@ internal/proxy      出口代理池：解析 / 轮询 / 健康台账 / CONNECT+S
 internal/store      状态文件：账号、密钥、模型缓存、设置
 internal/pool       号池运行时：轮询、冷却、失败换号
 internal/gateway    协议翻译：OpenAI ⇄ Anthropic（请求 / 响应 / SSE）
-internal/server     HTTP 路由、鉴权、管理接口、内嵌控制台
+internal/server     HTTP 路由、鉴权、管理接口、内嵌控制台（web/ 下的 index.html + style.css + js/*，go:embed）
 ```
 
 ## 已知限制（shortcut）

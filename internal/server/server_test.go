@@ -927,3 +927,71 @@ func TestGeminiUnknownModelAndMethod(t *testing.T) {
 		t.Fatalf("未知方法应 404，得到 %d", badAction.StatusCode)
 	}
 }
+
+func TestConsoleAssetsAndCSP(t *testing.T) {
+	h := newHarness(t, 1)
+	page := h.do(t, http.MethodGet, "/", "")
+	if page.StatusCode != 200 {
+		t.Fatalf("控制台应可访问，得到 %d", page.StatusCode)
+	}
+	csp := page.Header.Get("content-security-policy")
+	if !strings.Contains(csp, "script-src 'self'") {
+		t.Fatalf("缺少 CSP 头: %q", csp)
+	}
+	body := readBody(t, page)
+	// 不能有内联脚本 / 内联事件处理器（CSP 会拦）。
+	if strings.Contains(body, "onclick=") || strings.Contains(body, "<script>") {
+		t.Fatal("控制台 HTML 不应包含内联脚本或内联事件处理器")
+	}
+	if !strings.Contains(body, `src="/js/app.js"`) || !strings.Contains(body, `href="/style.css"`) {
+		t.Fatal("控制台应引用外置 app.js 与 style.css")
+	}
+	// 六个标签页都在。
+	for _, tab := range []string{"概览", "账号池", "出口代理", "密钥", "日志", "设置"} {
+		if !strings.Contains(body, tab) {
+			t.Fatalf("控制台缺少标签页：%s", tab)
+		}
+	}
+
+	css := h.do(t, http.MethodGet, "/style.css", "")
+	if css.StatusCode != 200 || !strings.Contains(css.Header.Get("content-type"), "text/css") {
+		t.Fatalf("style.css 不对: %d %q", css.StatusCode, css.Header.Get("content-type"))
+	}
+	if !strings.Contains(readBody(t, css), "data-theme") {
+		t.Fatal("style.css 缺少主题令牌")
+	}
+	for _, js := range []string{"/js/app.js", "/js/api.js", "/js/dom.js", "/js/views.js", "/js/theme-boot.js"} {
+		resp := h.do(t, http.MethodGet, js, "")
+		if resp.StatusCode != 200 {
+			t.Fatalf("%s 应可访问，得到 %d", js, resp.StatusCode)
+		}
+		if ct := resp.Header.Get("content-type"); !strings.Contains(ct, "javascript") {
+			t.Fatalf("%s content-type 不对: %q", js, ct)
+		}
+		_ = readBody(t, resp)
+	}
+	if resp := h.do(t, http.MethodGet, "/js/not-exist.js", ""); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("不存在的脚本应 404，得到 %d", resp.StatusCode)
+	}
+	if resp := h.do(t, http.MethodGet, "/admin", ""); resp.StatusCode != 200 {
+		t.Fatalf("/admin 也应提供控制台，得到 %d", resp.StatusCode)
+	}
+}
+
+func TestAccountViewsIncludeProxyLabel(t *testing.T) {
+	h := newHarness(t, 1)
+	acct := h.store.Accounts()[0]
+	if err := h.store.UpdateAccount(acct.ID, func(a *store.Account) bool {
+		a.Proxy = "socks5://user:secret@127.0.0.1:1080"
+		return true
+	}); err != nil {
+		t.Fatalf("绑定出口失败: %v", err)
+	}
+	body := readBody(t, h.do(t, http.MethodGet, "/api/accounts", ""))
+	if !strings.Contains(body, "127.0.0.1:1080") {
+		t.Fatalf("账号视图应带出口标签: %s", body)
+	}
+	if strings.Contains(body, "secret") {
+		t.Fatal("账号视图不能泄漏代理凭据")
+	}
+}

@@ -78,6 +78,7 @@ func (s *Server) accountViews() []map[string]any {
 			"createdAt":   a.CreatedAt,
 			"lastUsedAt":  a.LastUsedAt,
 			"reason":      reason,
+			"proxy":       proxy.Label(a.Proxy),
 		}
 		if !cooldownUntil.IsZero() && cooldownUntil.After(time.Now()) {
 			view["cooldownUntil"] = cooldownUntil.Unix()

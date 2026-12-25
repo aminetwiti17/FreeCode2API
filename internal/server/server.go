@@ -97,6 +97,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/favicon.ico", s.handleLogo)
 	mux.HandleFunc("/", s.handleConsole)
 	mux.HandleFunc("/admin", s.handleConsole)
+	mux.HandleFunc("/style.css", s.handleConsoleAsset)
+	mux.HandleFunc("/js/", s.handleConsoleAsset)
 	mux.HandleFunc("/api/status", s.withAdminAuth(s.handleStatus))
 	mux.HandleFunc("/api/accounts", s.withAdminAuth(s.handleAccounts))
 	mux.HandleFunc("/api/accounts/device", s.withAdminAuth(s.handleDeviceStart))
