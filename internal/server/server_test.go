@@ -1,0 +1,584 @@
+package server
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"freecode2api/internal/freecode"
+	"freecode2api/internal/store"
+)
+
+// fakeUpstream 模拟 freecode 上游（token / session / catalog / messages）。
+type fakeUpstream struct {
+	mu          sync.Mutex
+	tokenCalls  int
+	lastHeaders http.Header
+	lastBody    map[string]any
+	// failFirst 让前 N 次推理返回 500（测试失败换号）。
+	failFirst int
+	infCalls  int
+}
+
+func (f *fakeUpstream) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/auth/oauth2/token", func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		f.mu.Lock()
+		f.tokenCalls++
+		f.mu.Unlock()
+		refresh := "rt-rotated"
+		if strings.Contains(r.PostForm.Get("grant_type"), "device_code") {
+			refresh = "rt-from-device"
+		}
+		writeJSON(w, 200, map[string]any{
+			"access_token": "at-test", "refresh_token": refresh, "expires_in": 3600,
+		})
+	})
+	mux.HandleFunc("/api/auth/device/code", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]any{
+			"device_code":               "dc-1",
+			"user_code":                 "ABCD1234",
+			"verification_uri":          "https://freecode.sh/activate",
+			"verification_uri_complete": "https://freecode.sh/activate?user_code=ABCD1234",
+			"expires_in":                900,
+			"interval":                  5,
+		})
+	})
+	mux.HandleFunc("/api/auth/get-session", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]any{"user": map[string]any{
+			"id": "u-1", "name": "Lizi", "email": "lizi@example.com",
+		}})
+	})
+	mux.HandleFunc("/api/workspace/funded-models", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]any{
+			"models": []map[string]any{
+				{"id": "free", "label": "DeepSeek 4.1 Flash 12-14"},
+				{"id": "gemini-neon", "label": "Gemini Helium"},
+			},
+			"defaultModel": "free",
+		})
+	})
+	mux.HandleFunc("/api/workspace/inference/v1/messages", func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var payload map[string]any
+		_ = json.Unmarshal(body, &payload)
+		f.mu.Lock()
+		f.infCalls++
+		f.lastHeaders = r.Header.Clone()
+		f.lastBody = payload
+		fail := f.infCalls <= f.failFirst
+		f.mu.Unlock()
+		if fail {
+			w.Header().Set("content-type", "application/json")
+			w.WriteHeader(500)
+			_, _ = w.Write([]byte(`{"type":"error","error":{"type":"api_error","message":"boom"}}`))
+			return
+		}
+		stream, _ := payload["stream"].(bool)
+		if !stream {
+			writeJSON(w, 200, map[string]any{
+				"id":          "msg_test",
+				"type":        "message",
+				"role":        "assistant",
+				"model":       payload["model"],
+				"stop_reason": "end_turn",
+				"content":     []any{map[string]any{"type": "text", "text": "你好！"}},
+				"usage":       map[string]any{"input_tokens": 10, "output_tokens": 3},
+			})
+			return
+		}
+		w.Header().Set("content-type", "text/event-stream; charset=utf-8")
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(
+			"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s\",\"usage\":{\"input_tokens\":8,\"output_tokens\":0}}}\n\n" +
+				"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+				"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hel\"}}\n\n" +
+				"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"lo\"}}\n\n" +
+				"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n" +
+				"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"))
+	})
+	mux.HandleFunc("/api/auth/freecode/time", func(w http.ResponseWriter, r *http.Request) {})
+	return mux
+}
+
+type harness struct {
+	upstream *fakeUpstream
+	ts       *httptest.Server
+	srv      *Server
+	store    *store.Store
+}
+
+func newHarness(t *testing.T, accounts int) *harness {
+	t.Helper()
+	up := &fakeUpstream{}
+	upTS := httptest.NewServer(up.handler())
+	t.Cleanup(upTS.Close)
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatalf("打开状态文件失败: %v", err)
+	}
+	jwk, err := freecode.GenerateJWK()
+	if err != nil {
+		t.Fatalf("生成 JWK 失败: %v", err)
+	}
+	for i := 0; i < accounts; i++ {
+		if _, _, err := st.AddAccount(store.Account{
+			Name:         "acc",
+			RefreshToken: "rt-" + string(rune('a'+i)),
+			DpopJWK:      jwk,
+		}); err != nil {
+			t.Fatalf("新增账号失败: %v", err)
+		}
+	}
+
+	client := freecode.NewClient()
+	client.AuthOrigin = upTS.URL
+	client.APIOrigin = upTS.URL
+	client.HTTP = upTS.Client()
+	client.Identity = &freecode.Identity{Version: 1, Fingerprint: strings.Repeat("a", 43), Quality: "strong", Components: map[string]any{"hostname": "x"}}
+
+	srv := New(Config{Store: st, Client: client, Version: "test"})
+	gwTS := httptest.NewServer(srv.Handler())
+	t.Cleanup(gwTS.Close)
+	return &harness{upstream: up, ts: gwTS, srv: srv, store: st}
+}
+
+func (h *harness) do(t *testing.T, method, path, body string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(method, h.ts.URL+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("构造请求失败: %v", err)
+	}
+	if body != "" {
+		req.Header.Set("content-type", "application/json")
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("请求失败: %v", err)
+	}
+	t.Cleanup(func() { resp.Body.Close() })
+	return resp
+}
+
+func readBody(t *testing.T, resp *http.Response) string {
+	t.Helper()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("读取响应失败: %v", err)
+	}
+	return string(b)
+}
+
+func TestChatCompletionsNonStream(t *testing.T) {
+	h := newHarness(t, 1)
+	resp := h.do(t, http.MethodPost, "/v1/chat/completions",
+		`{"model":"free","messages":[{"role":"user","content":"你好"}]}`)
+	if resp.StatusCode != 200 {
+		t.Fatalf("状态码 %d: %s", resp.StatusCode, readBody(t, resp))
+	}
+	var out map[string]any
+	if err := json.Unmarshal([]byte(readBody(t, resp)), &out); err != nil {
+		t.Fatalf("响应不是 JSON: %v", err)
+	}
+	if out["model"] != "free" || out["object"] != "chat.completion" {
+		t.Fatalf("响应顶层字段不对: %v", out)
+	}
+	choice := out["choices"].([]any)[0].(map[string]any)
+	if choice["message"].(map[string]any)["content"] != "你好！" {
+		t.Fatalf("正文不对: %v", choice)
+	}
+
+	// 上游应该收到翻译后的 Anthropic 请求与桌面端协议头。
+	h.upstream.mu.Lock()
+	headers := h.upstream.lastHeaders
+	body := h.upstream.lastBody
+	h.upstream.mu.Unlock()
+	if !strings.HasPrefix(headers.Get("Authorization"), "DPoP ") {
+		t.Fatalf("Authorization 头不对: %q", headers.Get("Authorization"))
+	}
+	if headers.Get("dpop") == "" {
+		t.Fatal("缺少 DPoP 自证头")
+	}
+	if headers.Get("x-freecode-surface") != "desktop" {
+		t.Fatalf("x-freecode-surface 不对: %q", headers.Get("x-freecode-surface"))
+	}
+	if headers.Get("x-freecode-machine-identity") == "" {
+		t.Fatal("缺少机器指纹头")
+	}
+	if headers.Get("x-freecode-conversation") == "" || headers.Get("x-freecode-conversation-created-at") == "" {
+		t.Fatal("缺少会话头")
+	}
+	if body["model"] != "free" || body["max_tokens"] == nil {
+		t.Fatalf("上游请求体不对: %v", body)
+	}
+}
+
+func TestChatCompletionsStream(t *testing.T) {
+	h := newHarness(t, 1)
+	resp := h.do(t, http.MethodPost, "/v1/chat/completions",
+		`{"model":"free","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hi"}]}`)
+	if resp.StatusCode != 200 {
+		t.Fatalf("状态码 %d: %s", resp.StatusCode, readBody(t, resp))
+	}
+	if ct := resp.Header.Get("content-type"); !strings.HasPrefix(ct, "text/event-stream") {
+		t.Fatalf("content-type 不对: %q", ct)
+	}
+	body := readBody(t, resp)
+	if !strings.Contains(body, `"content":"Hel"`) || !strings.Contains(body, `"content":"lo"`) {
+		t.Fatalf("流式正文未翻译: %s", body)
+	}
+	if !strings.Contains(body, `"finish_reason":"stop"`) {
+		t.Fatalf("缺少 finish_reason: %s", body)
+	}
+	if !strings.Contains(body, `"prompt_tokens":8`) {
+		t.Fatalf("缺少 usage 分块: %s", body)
+	}
+	if !strings.HasSuffix(body, "data: [DONE]\n\n") {
+		t.Fatalf("流未以 [DONE] 结束: %s", body)
+	}
+}
+
+func TestAnthropicMessagesPassthrough(t *testing.T) {
+	h := newHarness(t, 1)
+	resp := h.do(t, http.MethodPost, "/v1/messages",
+		`{"model":"freecode/gemini-neon","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"stream":true}`)
+	if resp.StatusCode != 200 {
+		t.Fatalf("状态码 %d: %s", resp.StatusCode, readBody(t, resp))
+	}
+	body := readBody(t, resp)
+	if !strings.Contains(body, "event: content_block_delta") || !strings.Contains(body, "event: message_stop") {
+		t.Fatalf("SSE 未原样透传: %s", body)
+	}
+	h.upstream.mu.Lock()
+	model := h.upstream.lastBody["model"]
+	h.upstream.mu.Unlock()
+	if model != "gemini-neon" {
+		t.Fatalf("freecode/ 前缀应被剥离，得到 %v", model)
+	}
+}
+
+func TestModelsEndpoint(t *testing.T) {
+	h := newHarness(t, 1)
+	resp := h.do(t, http.MethodGet, "/v1/models", "")
+	if resp.StatusCode != 200 {
+		t.Fatalf("状态码 %d: %s", resp.StatusCode, readBody(t, resp))
+	}
+	var out struct {
+		Object string `json:"object"`
+		Data   []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(readBody(t, resp)), &out); err != nil {
+		t.Fatalf("响应不是 JSON: %v", err)
+	}
+	if out.Object != "list" || len(out.Data) != 2 || out.Data[0].ID != "free" {
+		t.Fatalf("/v1/models 不对: %+v", out)
+	}
+}
+
+func TestUnknownModelRejected(t *testing.T) {
+	h := newHarness(t, 1)
+	resp := h.do(t, http.MethodPost, "/v1/chat/completions",
+		`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("未知模型应 404，得到 %d: %s", resp.StatusCode, readBody(t, resp))
+	}
+	if !strings.Contains(readBody(t, resp), "model_not_found") {
+		t.Fatal("错误码应为 model_not_found")
+	}
+	resp2 := h.do(t, http.MethodPost, "/v1/messages",
+		`{"model":"nope","messages":[{"role":"user","content":"hi"}]}`)
+	if resp2.StatusCode != http.StatusNotFound {
+		t.Fatalf("Anthropic 面未知模型应 404，得到 %d", resp2.StatusCode)
+	}
+}
+
+func TestAPIKeyEnforced(t *testing.T) {
+	h := newHarness(t, 1)
+	// 未签发密钥时回环放行。
+	if resp := h.do(t, http.MethodGet, "/v1/models", ""); resp.StatusCode != 200 {
+		t.Fatalf("回环无密钥应放行，得到 %d", resp.StatusCode)
+	}
+	key, err := h.store.CreateKey("t")
+	if err != nil {
+		t.Fatalf("签发密钥失败: %v", err)
+	}
+	resp := h.do(t, http.MethodGet, "/v1/models", "")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("签发密钥后无密钥请求应 401，得到 %d", resp.StatusCode)
+	}
+	req, _ := http.NewRequest(http.MethodGet, h.ts.URL+"/v1/models", nil)
+	req.Header.Set("Authorization", "Bearer "+key.Key)
+	okResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("带密钥请求失败: %v", err)
+	}
+	defer okResp.Body.Close()
+	if okResp.StatusCode != 200 {
+		t.Fatalf("带密钥请求应 200，得到 %d", okResp.StatusCode)
+	}
+}
+
+func TestNoAccountsReturns502(t *testing.T) {
+	h := newHarness(t, 0)
+	resp := h.do(t, http.MethodPost, "/v1/chat/completions",
+		`{"model":"free","messages":[{"role":"user","content":"hi"}]}`)
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("无账号应 502，得到 %d: %s", resp.StatusCode, readBody(t, resp))
+	}
+	if !strings.Contains(readBody(t, resp), "没有可用账号") {
+		t.Fatalf("错误提示不对: %s", readBody(t, resp))
+	}
+}
+
+func TestFailoverToSecondAccount(t *testing.T) {
+	h := newHarness(t, 2)
+	h.upstream.failFirst = 1 // 第一次推理 500 → 换号重试成功
+	resp := h.do(t, http.MethodPost, "/v1/chat/completions",
+		`{"model":"free","messages":[{"role":"user","content":"hi"}]}`)
+	if resp.StatusCode != 200 {
+		t.Fatalf("换号后应成功，得到 %d: %s", resp.StatusCode, readBody(t, resp))
+	}
+	if !strings.Contains(readBody(t, resp), "你好") {
+		t.Fatal("换号响应内容不对")
+	}
+	h.upstream.mu.Lock()
+	calls := h.upstream.infCalls
+	h.upstream.mu.Unlock()
+	if calls != 2 {
+		t.Fatalf("应调用上游 2 次（失败 + 换号），得到 %d", calls)
+	}
+	// 第一个账号应进入冷却。
+	accounts := h.store.Accounts()
+	until, reason := h.srv.Pool.Status(accounts[0].ID)
+	if until.IsZero() || reason == "" {
+		t.Fatalf("失败账号应冷却: until=%v reason=%q", until, reason)
+	}
+}
+
+func TestRefreshTokenRotatesIntoStore(t *testing.T) {
+	h := newHarness(t, 1)
+	resp := h.do(t, http.MethodPost, "/v1/messages",
+		`{"model":"free","messages":[{"role":"user","content":"hi"}]}`)
+	if resp.StatusCode != 200 {
+		t.Fatalf("状态码 %d: %s", resp.StatusCode, readBody(t, resp))
+	}
+	accounts := h.store.Accounts()
+	if len(accounts) != 1 || accounts[0].RefreshToken != "rt-rotated" {
+		t.Fatalf("轮换后的 refresh token 未回写: %+v", accounts)
+	}
+	h.upstream.mu.Lock()
+	tokenCalls := h.upstream.tokenCalls
+	h.upstream.mu.Unlock()
+	if tokenCalls != 1 {
+		t.Fatalf("access token 应只兑换一次（之后走缓存），得到 %d", tokenCalls)
+	}
+}
+
+func TestAdminAuthAndDeviceFlowStart(t *testing.T) {
+	h := newHarness(t, 1)
+	// 未设口令：回环可用。
+	if resp := h.do(t, http.MethodGet, "/api/status", ""); resp.StatusCode != 200 {
+		t.Fatalf("回环访问管理接口应放行，得到 %d", resp.StatusCode)
+	}
+	body := readBody(t, h.do(t, http.MethodGet, "/api/status", ""))
+	if !strings.Contains(body, `"identityQuality":"strong"`) {
+		t.Fatalf("状态里缺少指纹质量: %s", body)
+	}
+
+	if err := h.store.SetAdminPassword("pw"); err != nil {
+		t.Fatalf("设置口令失败: %v", err)
+	}
+	if resp := h.do(t, http.MethodGet, "/api/status", ""); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("设口令后无口令请求应 401，得到 %d", resp.StatusCode)
+	}
+	req, _ := http.NewRequest(http.MethodGet, h.ts.URL+"/api/status", nil)
+	req.Header.Set("X-Admin-Password", "pw")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("带口令请求失败: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("带口令请求应 200，得到 %d", resp.StatusCode)
+	}
+}
+
+func TestConsoleServed(t *testing.T) {
+	h := newHarness(t, 1)
+	resp := h.do(t, http.MethodGet, "/", "")
+	if resp.StatusCode != 200 {
+		t.Fatalf("控制台应可访问，得到 %d", resp.StatusCode)
+	}
+	body := readBody(t, resp)
+	if !strings.Contains(body, "FreeCode2API") || !strings.Contains(body, "设备登录") {
+		t.Fatalf("控制台内容不对: %.200s", body)
+	}
+}
+
+func TestDeviceLoginFlow(t *testing.T) {
+	h := newHarness(t, 0)
+	resp := h.do(t, http.MethodPost, "/api/accounts/device", "")
+	if resp.StatusCode != 200 {
+		t.Fatalf("开始设备登录失败: %d %s", resp.StatusCode, readBody(t, resp))
+	}
+	var start struct {
+		ID                      string `json:"id"`
+		UserCode                string `json:"userCode"`
+		VerificationURIComplete string `json:"verificationUriComplete"`
+	}
+	if err := json.Unmarshal([]byte(readBody(t, resp)), &start); err != nil {
+		t.Fatalf("响应解析失败: %v", err)
+	}
+	if start.ID == "" || start.UserCode != "ABCD1234" || !strings.Contains(start.VerificationURIComplete, "ABCD1234") {
+		t.Fatalf("设备码响应不对: %+v", start)
+	}
+
+	poll := h.do(t, http.MethodGet, "/api/accounts/device/"+start.ID, "")
+	if poll.StatusCode != 200 {
+		t.Fatalf("轮询失败: %d %s", poll.StatusCode, readBody(t, poll))
+	}
+	var result struct {
+		Status  string `json:"status"`
+		Account struct {
+			ID    string `json:"id"`
+			Email string `json:"email"`
+		} `json:"account"`
+	}
+	if err := json.Unmarshal([]byte(readBody(t, poll)), &result); err != nil {
+		t.Fatalf("轮询响应解析失败: %v", err)
+	}
+	if result.Status != "ok" || result.Account.Email != "lizi@example.com" {
+		t.Fatalf("设备登录结果不对: %+v", result)
+	}
+	accounts := h.store.Accounts()
+	if len(accounts) != 1 || accounts[0].RefreshToken != "rt-rotated" {
+		// 兑换后立刻调用 get-session 会触发一次 refresh 轮换，因此是 rt-rotated。
+		t.Fatalf("账号未入库或凭据不对: %+v", accounts)
+	}
+	if accounts[0].DpopJWK == nil || !accounts[0].DpopJWK.Valid() {
+		t.Fatal("账号未保存 DPoP 私钥")
+	}
+	if cache := h.store.Models(); cache == nil || len(cache.Models) == 0 {
+		t.Fatal("登录成功后应刷新模型目录")
+	}
+}
+
+func TestAccountDisableAndDelete(t *testing.T) {
+	h := newHarness(t, 1)
+	acct := h.store.Accounts()[0]
+	req, _ := http.NewRequest(http.MethodPatch, h.ts.URL+"/api/accounts/"+acct.ID, strings.NewReader(`{"disabled":true}`))
+	req.Header.Set("content-type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("停用请求失败: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("停用失败: %d", resp.StatusCode)
+	}
+	if got, _ := h.store.Account(acct.ID); !got.Disabled {
+		t.Fatal("账号未停用")
+	}
+	// 停用后调度器不应再选到它。
+	if picked := h.srv.Pool.Pick(nil); picked != nil {
+		t.Fatalf("停用账号仍被选中: %+v", picked)
+	}
+
+	del, err := http.NewRequest(http.MethodDelete, h.ts.URL+"/api/accounts/"+acct.ID, nil)
+	if err != nil {
+		t.Fatalf("构造删除请求失败: %v", err)
+	}
+	delResp, err := http.DefaultClient.Do(del)
+	if err != nil {
+		t.Fatalf("删除请求失败: %v", err)
+	}
+	defer delResp.Body.Close()
+	if delResp.StatusCode != 200 {
+		t.Fatalf("删除失败: %d", delResp.StatusCode)
+	}
+	if len(h.store.Accounts()) != 0 {
+		t.Fatal("账号未被删除")
+	}
+}
+
+func TestKeyAdminEndpoints(t *testing.T) {
+	h := newHarness(t, 1)
+	resp := h.do(t, http.MethodPost, "/api/keys", `{"name":"ci"}`)
+	if resp.StatusCode != 200 {
+		t.Fatalf("签发密钥失败: %d %s", resp.StatusCode, readBody(t, resp))
+	}
+	var created struct {
+		Key struct {
+			ID  string `json:"id"`
+			Key string `json:"key"`
+		} `json:"key"`
+	}
+	if err := json.Unmarshal([]byte(readBody(t, resp)), &created); err != nil {
+		t.Fatalf("响应解析失败: %v", err)
+	}
+	if created.Key.Key == "" {
+		t.Fatal("未返回密钥")
+	}
+	req, err := http.NewRequest(http.MethodDelete, h.ts.URL+"/api/keys/"+created.Key.ID, nil)
+	if err != nil {
+		t.Fatalf("构造删除请求失败: %v", err)
+	}
+	delResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("删除密钥失败: %v", err)
+	}
+	defer delResp.Body.Close()
+	if delResp.StatusCode != 200 {
+		t.Fatalf("删除密钥应 200，得到 %d", delResp.StatusCode)
+	}
+	if h.store.HasKeys() {
+		t.Fatal("密钥未删除")
+	}
+}
+
+func TestLogsRecorded(t *testing.T) {
+	h := newHarness(t, 1)
+	resp := h.do(t, http.MethodPost, "/v1/chat/completions",
+		`{"model":"free","messages":[{"role":"user","content":"hi"}]}`)
+	if resp.StatusCode != 200 {
+		t.Fatalf("请求失败: %d", resp.StatusCode)
+	}
+	logs := h.srv.logs.Recent(10)
+	if len(logs) != 1 || logs[0].Path != "/v1/chat/completions" || logs[0].Model != "free" {
+		t.Fatalf("请求日志不对: %+v", logs)
+	}
+	if logs[0].PromptTokens != 10 || logs[0].CompletionTokens != 3 {
+		t.Fatalf("日志 tokens 不对: %+v", logs[0])
+	}
+}
+
+func TestLogoEndpoints(t *testing.T) {
+	h := newHarness(t, 0)
+	logo := h.do(t, http.MethodGet, "/logo.svg", "")
+	if logo.StatusCode != 200 {
+		t.Fatalf("logo 应可访问，得到 %d", logo.StatusCode)
+	}
+	if ct := logo.Header.Get("content-type"); !strings.Contains(ct, "svg") {
+		t.Fatalf("logo content-type 不对: %q", ct)
+	}
+	if body := readBody(t, logo); !strings.Contains(body, "<svg") {
+		t.Fatalf("logo 内容不对: %.80s", body)
+	}
+	ico := h.do(t, http.MethodGet, "/favicon.ico", "")
+	if ico.StatusCode != 200 || ico.Header.Get("content-type") != "image/x-icon" {
+		t.Fatalf("favicon 不对: %d %q", ico.StatusCode, ico.Header.Get("content-type"))
+	}
+	resp := h.do(t, http.MethodGet, "/", "")
+	if body := readBody(t, resp); !strings.Contains(body, `src="/logo.svg"`) {
+		t.Fatal("控制台未引用 logo")
+	}
+}

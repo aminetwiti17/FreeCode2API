@@ -1,0 +1,244 @@
+// Package server 暴露 OpenAI / Anthropic 双协议 HTTP 接口、管理接口与控制台。
+package server
+
+import (
+	"encoding/json"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"freecode2api/internal/freecode"
+	"freecode2api/internal/pool"
+	"freecode2api/internal/store"
+)
+
+// Server 是网关 HTTP 服务。
+type Server struct {
+	Store   *store.Store
+	Client  *freecode.Client
+	Pool    *pool.Pool
+	Version string
+
+	startAt time.Time
+	logs    *logRing
+
+	mu    sync.Mutex
+	flows map[string]*deviceFlow
+
+	// catalogMu 串行化模型目录刷新（避免并发打上游）。
+	catalogMu sync.Mutex
+}
+
+// Config 是构造 Server 的参数。
+type Config struct {
+	Store   *store.Store
+	Client  *freecode.Client
+	Version string
+}
+
+// New 构造网关服务，并把 refresh token 轮换回写到状态文件。
+func New(cfg Config) *Server {
+	s := &Server{
+		Store:   cfg.Store,
+		Client:  cfg.Client,
+		Pool:    pool.New(cfg.Store),
+		Version: cfg.Version,
+		startAt: time.Now(),
+		logs:    newLogRing(300),
+		flows:   map[string]*deviceFlow{},
+	}
+	s.Client.OnRefresh = func(accountID, refreshToken, _ string, _ time.Time) {
+		_ = s.Store.UpdateAccount(accountID, func(a *store.Account) bool {
+			if a.RefreshToken == refreshToken {
+				return false
+			}
+			a.RefreshToken = refreshToken
+			return true
+		})
+	}
+	return s
+}
+
+// Handler 返回带全部路由的 http.Handler。
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+
+	// 数据面
+	mux.HandleFunc("/v1/models", s.withAuth(s.handleModels))
+	mux.HandleFunc("/v1/messages", s.withAuth(s.handleAnthropicMessages))
+	mux.HandleFunc("/v1/chat/completions", s.withAuth(s.handleChatCompletions))
+	mux.HandleFunc("/healthz", s.handleHealth)
+
+	// 控制台与管理接口
+	mux.HandleFunc("/logo.svg", s.handleLogo)
+	mux.HandleFunc("/favicon.ico", s.handleLogo)
+	mux.HandleFunc("/", s.handleConsole)
+	mux.HandleFunc("/admin", s.handleConsole)
+	mux.HandleFunc("/api/status", s.withAdminAuth(s.handleStatus))
+	mux.HandleFunc("/api/accounts", s.withAdminAuth(s.handleAccounts))
+	mux.HandleFunc("/api/accounts/device", s.withAdminAuth(s.handleDeviceStart))
+	mux.HandleFunc("/api/accounts/device/", s.withAdminAuth(s.handleDevicePoll))
+	mux.HandleFunc("/api/accounts/desktop-import", s.withAdminAuth(s.handleDesktopImport))
+	mux.HandleFunc("/api/accounts/", s.withAdminAuth(s.handleAccountItem))
+	mux.HandleFunc("/api/keys", s.withAdminAuth(s.handleKeys))
+	mux.HandleFunc("/api/keys/", s.withAdminAuth(s.handleKeyItem))
+	mux.HandleFunc("/api/models/refresh", s.withAdminAuth(s.handleModelsRefresh))
+	mux.HandleFunc("/api/logs", s.withAdminAuth(s.handleLogs))
+	return mux
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	accounts := s.Store.Accounts()
+	active := 0
+	for _, a := range accounts {
+		if !a.Disabled && !a.Blocked {
+			active++
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":   "ok",
+		"version":  s.Version,
+		"accounts": active,
+		"uptime":   int64(time.Since(s.startAt).Seconds()),
+	})
+}
+
+// --- 账号选择与上游调用 ---
+
+// maxAccountAttempts 是一次请求最多换几个账号。
+const maxAccountAttempts = 4
+
+// upstreamCall 用号池里的账号发起一次上游调用，失败按策略换号。
+//
+// fn 拿到账号后用其凭据发请求；返回的 *HTTPError 决定是冷却换号、封禁换号
+// 还是直接终止（客户端请求本身不合法）。
+func (s *Server) upstreamCall(fn func(acct *store.Account) (*http.Response, error)) (*http.Response, *store.Account, error) {
+	excluded := map[string]bool{}
+	var lastErr error
+	for attempt := 0; attempt < maxAccountAttempts; attempt++ {
+		acct := s.Pool.Pick(excluded)
+		if acct == nil {
+			break
+		}
+		resp, err := fn(acct)
+		if err == nil {
+			s.Pool.OK(acct.ID)
+			_ = s.Store.UpdateAccount(acct.ID, func(a *store.Account) bool {
+				a.LastUsedAt = time.Now().Unix()
+				a.LastError = ""
+				return true
+			})
+			return resp, acct, nil
+		}
+		lastErr = err
+		excluded[acct.ID] = true
+		httpErr, ok := err.(*freecode.HTTPError)
+		if !ok {
+			s.Pool.Note(acct.ID, err.Error())
+			continue
+		}
+		switch {
+		case httpErr.Status == http.StatusUnauthorized ||
+			(httpErr.Status == http.StatusForbidden && httpErr.Code != "device_verification_required" && httpErr.Code != "session_busy"):
+			// 凭据失效 / 账号被策略拒绝：标为封禁，后续不再选用。
+			s.Pool.Block(acct.ID, httpErr.Error())
+			_ = s.Store.UpdateAccount(acct.ID, func(a *store.Account) bool {
+				if a.Blocked && a.BlockReason == httpErr.Error() {
+					return false
+				}
+				a.Blocked = true
+				a.BlockReason = httpErr.Error()
+				a.LastError = httpErr.Error()
+				return true
+			})
+		case httpErr.Retryable():
+			s.Pool.Cooldown(acct.ID, retryAfterDuration(resp, 45*time.Second), httpErr.Error())
+			s.Pool.Note(acct.ID, httpErr.Error())
+			_ = s.Store.UpdateAccount(acct.ID, func(a *store.Account) bool {
+				if a.LastError == httpErr.Error() {
+					return false
+				}
+				a.LastError = httpErr.Error()
+				return true
+			})
+		default:
+			// 请求本身不合法（400 / 404 / 413 …）：换号也没用，直接返回。
+			return nil, acct, err
+		}
+	}
+	if lastErr != nil {
+		return nil, nil, lastErr
+	}
+	return nil, nil, errNoAccount
+}
+
+func retryAfterDuration(resp *http.Response, fallback time.Duration) time.Duration {
+	if resp == nil {
+		return fallback
+	}
+	raw := strings.TrimSpace(resp.Header.Get("Retry-After"))
+	if raw == "" {
+		return fallback
+	}
+	var secs int
+	if _, err := fmtSscan(raw, &secs); err != nil || secs <= 0 {
+		return fallback
+	}
+	d := time.Duration(secs) * time.Second
+	if d > 5*time.Minute {
+		d = 5 * time.Minute
+	}
+	return d
+}
+
+// --- 通用响应工具 ---
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("content-type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// writeOpenAIErr 写出 OpenAI 风格错误。
+func writeOpenAIErr(w http.ResponseWriter, status int, message, code string) {
+	writeJSON(w, status, map[string]any{
+		"error": map[string]any{"message": message, "type": openAIErrType(status), "code": code},
+	})
+}
+
+// writeAnthropicErr 写出 Anthropic 风格错误。
+func writeAnthropicErr(w http.ResponseWriter, status int, message, errType string) {
+	writeJSON(w, status, map[string]any{
+		"type":  "error",
+		"error": map[string]any{"type": errType, "message": message},
+	})
+}
+
+func openAIErrType(status int) string {
+	switch {
+	case status == http.StatusUnauthorized:
+		return "authentication_error"
+	case status == http.StatusTooManyRequests:
+		return "rate_limit_error"
+	case status >= 500:
+		return "api_error"
+	}
+	return "invalid_request_error"
+}
+
+func anthropicErrType(status int) string {
+	switch {
+	case status == http.StatusUnauthorized:
+		return "authentication_error"
+	case status == http.StatusForbidden:
+		return "permission_error"
+	case status == http.StatusTooManyRequests:
+		return "rate_limit_error"
+	case status == http.StatusNotFound:
+		return "not_found_error"
+	case status >= 500:
+		return "api_error"
+	}
+	return "invalid_request_error"
+}

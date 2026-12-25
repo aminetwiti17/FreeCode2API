@@ -1,0 +1,178 @@
+<div align="center">
+
+<img src="docs/assets/logo.svg" alt="FreeCode2API" width="128" height="128">
+
+# FreeCode2API
+
+把 **freecode 桌面端（freecode.sh）** 的上游模型服务逆向复刻成一个
+**OpenAI / Anthropic 双协议兼容的 Go 网关**。
+
+复用桌面端同款的设备登录（OAuth device flow + DPoP 自证）与机器指纹，
+纯 Go 标准库实现，单文件约 7 MB，零外部依赖。
+
+</div>
+
+> Logo 取自 freecode 桌面端自带品牌素材（`resources/app/dist/brand/mark.svg`）。
+
+```text
+┌──────────────┐  /v1/chat/completions   ┌────────────────┐  DPoP + 机器指纹  ┌──────────────────────────────┐
+│ OpenAI SDK   │  /v1/messages           │  FreeCode2API  │  x-freecode-* 头  │ https://api.freecode.sh      │
+│ Claude Code  │  /v1/models             │    （本网关）   │ ────────────────▶ │ /api/workspace/inference/v1/ │
+│ pi / Cline   │  SSE 流式 / 非流式        │                │ ◀──────────────── │ messages（Anthropic 协议）    │
+└──────────────┘                        └───────┬────────┘   Anthropic SSE    └──────────────────────────────┘
+                                                │ 设备登录（浏览器输码）
+                                                ▼
+                            https://auth.freecode.sh/api/auth/device/code
+                            https://auth.freecode.sh/api/auth/oauth2/token
+```
+
+## 能力
+
+| 能力 | 说明 |
+| --- | --- |
+| 双协议 | OpenAI `/v1/chat/completions`（含工具调用 / 流式 / usage）；Anthropic `/v1/messages`（SSE 原样透传） |
+| 协议对齐 | `Authorization: DPoP <token>` + `DPoP` 自证（RFC 9449，ES256）+ `x-freecode-machine-identity` 机器指纹 + 桌面端客户端头 |
+| 号池治理 | 轮询、失败换号、冷却退避、凭据/策略失败自动封禁 |
+| 账号接入 | 设备登录（控制台一键）、`/api/accounts/desktop-import` 导入桌面端明文凭据 |
+| 模型目录 | 上游 `/api/workspace/funded-models` 缓存 10 分钟，`/v1/models` 输出 |
+| 控制台 | 内嵌单页 UI：账号 / 模型 / 密钥 / 请求日志 |
+| 安全 | 下游 API 密钥、管理口令、同源写保护、状态文件 0600 |
+
+## 快速开始
+
+```bash
+make build              # 产物 bin/freecode2api.exe（或 go build -o bin/freecode2api.exe .）
+./bin/freecode2api      # 默认监听 127.0.0.1:10088
+
+# 打开控制台 → 点「设备登录」→ 浏览器输码确认一次 → 自动入池 + 拉取模型目录
+# http://127.0.0.1:10088/
+```
+
+首次调用（尚未签发密钥时，仅本机回环可直连）：
+
+```bash
+curl http://127.0.0.1:10088/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"free","messages":[{"role":"user","content":"hi"}]}'
+
+curl -N http://127.0.0.1:10088/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"free","stream":true,"messages":[{"role":"user","content":"hi"}]}'
+
+# Anthropic 客户端（Claude Code 等）
+curl http://127.0.0.1:10088/v1/messages \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"free","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}'
+```
+
+Python OpenAI SDK：
+
+```python
+from openai import OpenAI
+client = OpenAI(base_url="http://127.0.0.1:10088/v1", api_key="fc-...")
+print(client.chat.completions.create(
+    model="free",
+    messages=[{"role": "user", "content": "hello"}],
+).choices[0].message.content)
+```
+
+## 接口清单
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/v1/models` | 上游模型目录（OpenAI list 格式） |
+| POST | `/v1/chat/completions` | OpenAI 协议（翻译成上游 Anthropic Messages） |
+| POST | `/v1/messages` | Anthropic 协议（原样透传上游，含 `stream:true`） |
+| GET | `/healthz` | 存活与可用账号数 |
+| GET | `/` `/admin` | 内嵌控制台 |
+| GET | `/api/status` | 版本 / 指纹质量 / 账号 / 模型 / 密钥数 |
+| POST | `/api/accounts/device` | 开始设备登录（返回 `userCode` 与浏览器链接） |
+| GET | `/api/accounts/device/{id}` | 轮询兑换进度（`pending` / `ok` / `error`） |
+| POST | `/api/accounts/desktop-import` | 导入桌面端 `session.json`（明文 `fcv3:` 记录） |
+| GET/DELETE/PATCH | `/api/accounts[/{id}]` | 列表 / 删除 / 停用·启用·解封 |
+| GET/POST/DELETE | `/api/keys[/{id}]` | 下游密钥管理 |
+| POST | `/api/models/refresh` | 立即刷新模型目录 |
+| GET | `/api/logs` | 最近 200 条请求日志 |
+
+上游模型 ID：`free`（默认，DeepSeek 4.1 Flash 12-14）、`gemini-neon`（Gemini Helium），
+以及账号目录里出现的 `muse-ember` / `gpt-astra` / `ergo`。
+请求体里写 `free` 或 `freecode/free` 均可（前缀会被剥离）。
+
+## 鉴权约定
+
+- **下游密钥**：`Authorization: Bearer fc-...` 或 `x-api-key`。
+  尚未签发任何密钥时：本机回环放行，非回环一律 `503 setup_required`；
+  签发过密钥后所有来源都校验。
+- **管理接口**：`X-Admin-Password: <口令>`。未设口令时仅回环可用。
+  写操作（非 GET/HEAD/OPTIONS）做同源校验，阻断跨站请求伪造。
+
+## 配置（环境变量 / 命令行）
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `FREECODE2API_HOST` / `-host` | `127.0.0.1` | 监听地址 |
+| `FREECODE2API_PORT` / `-port` | `10088` | 监听端口 |
+| `FREECODE2API_DATA_PATH` / `-data` | 可执行文件同目录 `freecode2api-data.json` | 状态文件 |
+| `FREECODE2API_ADMIN_PASSWORD` / `-admin-password` | 空 | 管理口令 |
+| `FREECODE2API_CLIENT_VERSION` | `0.1.0-rc.2035` | 发给上游的 `x-freecode-version` / User-Agent 版本号 |
+| `FREECODE2API_AUTH_URL` | `https://auth.freecode.sh` | 授权服务地址 |
+| `FREECODE2API_API_URL` | `https://api.freecode.sh` | 业务 API 地址 |
+| `FREECODE2API_ALLOW_INSECURE` / `-allow-insecure` | `false` | 允许非回环 + 无管理口令 |
+
+## 逆向结论（协议面）
+
+桌面端 `resources/app/local/runtime.mjs` 与实测（2026-12-25）：
+
+| 环节 | 结论 |
+| --- | --- |
+| 应用形态 | Electron 壳（`app.asar` 外的 `resources/app`）+ 本地 opencode 引擎（`resources/engine/opencode.exe`）+ 本地 relay |
+| 凭据落盘 | Windows `%LOCALAPPDATA%\freecode\session.json`（DPAPI / electron-safe-storage 加密，`version 2/3`）；非 Windows 或开发档位为明文 `fcv3:{refreshToken, dpopPrivateJwk}` |
+| 授权 | OAuth 2.0 设备流：`POST {auth}/api/auth/device/code` → 用户在 `https://freecode.sh/activate` 确认 → `POST {auth}/api/auth/oauth2/token` 带 **DPoP** 兑换 access/refresh token（`client_id=freecode-cli`） |
+| 鉴权头 | `Authorization: DPoP <access_token>` + `DPoP: <ES256 proof>`（`htm/htu/iat/jti`，带 access token 时附 `ath`） |
+| 设备校验 | 设备受限端点（推理 / side-chat / 搜索等）要求 `x-freecode-machine-identity` 为 **strong**（取到 `MachineGuid` 或硬件 UUID），且该指纹已通过 `GET {api}/api/auth/get-session` 完成设备登记；否则 `403 device_verification_required` |
+| 机器指纹 | `sha256("freecode:machine-fingerprint:v1\0" + stableJson(snapshot))`（base64url，43 字符）；`snapshot` 含 cpu / machineId / 网络 MAC / os / runtime / system 六段，components 逐段哈希；本网关与桌面端逐字节一致（见 `internal/freecode/identity_test.go`） |
+| 安装号 | `%APPDATA%\freecode\installation.json` 的 `h1_<sha256 hex>`，直接复用桌面端已有值 |
+| 客户端头 | `user-agent: FreeCode/<ver>`、`x-freecode-version/-platform/-architecture/-device-label/-timezone`、`x-freecode-installation` |
+| 推理入口 | `POST {api}/api/workspace/inference/v1/messages`，**Anthropic Messages 协议**（请求/响应/SSE 都是 Anthropic 形状），额外头：`x-freecode-surface: desktop`、`x-freecode-conversation`、`x-freecode-conversation-created-at` |
+| 模型目录 | `GET {api}/api/workspace/funded-models`（带 `x-freecode-desktop-funded-catalog: 1`） |
+| 周期令牌 | access token 1 小时；refresh token 每次刷新都会轮换，必须回写 |
+| 拒绝语义 | `409 client_update_required`（版本过旧）；`403 device_verification_required`（设备未登记 / 指纹弱）；`401` 凭据失效 |
+
+HAR（`freecode.sh.har`）里只有浏览器的 `auth.freecode.sh/api/workspace/profile|preferences`：
+会话 cookie（`__Secure-freecode.session_token`）能读钱包类接口，但推理端点仍然要
+DPoP token + 已登记设备，所以账号接入走设备登录（与桌面端一致），而不是 cookie 转发。
+
+完整细节与实测记录见 [docs/protocol.md](docs/protocol.md)。
+
+## 开发
+
+```bash
+make build   # 构建 bin/freecode2api
+make test    # go test ./...
+make vet     # go vet ./...
+make fmt     # gofmt -l -w
+make live    # 可选：真实上游冒烟（需 FREECODE_LIVE_CRED=<凭据文件路径>）
+```
+
+`internal/` 分层（与 DeepAICode2API 同构）：
+
+```text
+internal/freecode   上游客户端：DPoP / 机器指纹 / token 刷新 / 设备流 / 端点
+internal/store      状态文件：账号、密钥、模型缓存、设置
+internal/pool       号池运行时：轮询、冷却、失败换号
+internal/gateway    协议翻译：OpenAI ⇄ Anthropic（请求 / 响应 / SSE）
+internal/server     HTTP 路由、鉴权、管理接口、内嵌控制台
+```
+
+## 已知限制（shortcut）
+
+- `/v1/responses`（OpenAI Responses 协议）未实现。
+- `reasoning_effort` / `thinking` 不翻译（Anthropic 的 thinking 预算需显式给出）。
+- 桌面端 Windows 加密凭据（DPAPI / electron-safe-storage）不解密，导入只支持明文 `fcv3:` 记录。
+- 流式请求的 token 用量不进日志（只有非流式会解析 usage）；`stream_options.include_usage` 由上游 `message_delta` 提供。
+- 机器指纹的 `runtime.nodeVersion` 用常量 `v22.20.0`：与桌面端指纹可能不同（各自都是合法 strong 设备），上游账号的设备列表里会各占一条。
+- `x-freecode-timezone` 在 Windows 上退化为 `UTC`（不影响鉴权）。
+
+## License
+
+MIT

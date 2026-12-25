@@ -1,0 +1,4 @@
+bin/
+.git/
+*.exe
+freecode.sh.har

@@ -1,0 +1,383 @@
+package freecode
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+)
+
+// 上游常量（取自桌面端 local/runtime.mjs）。
+const (
+	DefaultAuthOrigin = "https://auth.freecode.sh"
+	DefaultAPIOrigin  = "https://api.freecode.sh"
+
+	clientID       = "freecode-cli"
+	oauthScope     = "openid profile email offline_access freecode:inference"
+	pathDeviceCode = "/api/auth/device/code"
+	pathToken      = "/api/auth/oauth2/token"
+	pathSession    = "/api/auth/get-session"
+	pathCatalog    = "/api/workspace/funded-models"
+	pathMessages   = "/api/workspace/inference/v1/messages"
+
+	grantDeviceCode = "urn:ietf:params:oauth:grant-type:device_code"
+	grantRefresh    = "refresh_token"
+
+	// DefaultClientVersion 是桌面端当前版本（resources/app/package.json 的 version）。
+	DefaultClientVersion = "0.1.0-rc.2035"
+
+	headerMachineIdentity = "x-freecode-machine-identity"
+	headerInstallation    = "x-freecode-installation"
+	headerVersion         = "x-freecode-version"
+	headerSurface         = "x-freecode-surface"
+	headerConversation    = "x-freecode-conversation"
+	headerConvCreatedAt   = "x-freecode-conversation-created-at"
+	headerFundedCatalog   = "x-freecode-desktop-funded-catalog"
+)
+
+// Credential 是一个上游账号的凭据：轮换 refresh token + 绑定的 DPoP 私钥。
+type Credential struct {
+	ID           string
+	RefreshToken string
+	JWK          *JWK
+}
+
+// Token 是 access token 与到期时间。
+type Token struct {
+	AccessToken  string
+	RefreshToken string
+	ExpiresAt    time.Time
+}
+
+// Client 是上游客户端：一个实例服务所有账号（按账号缓存 access token）。
+type Client struct {
+	AuthOrigin string
+	APIOrigin  string
+	HTTP       *http.Client
+
+	Version     string
+	Platform    string
+	Arch        string
+	Timezone    string
+	DeviceLabel string
+
+	Identity  *Identity
+	InstallID string
+
+	// OnRefresh 在 refresh token 轮换（或首次兑换）后被调用，用于回写状态文件。
+	OnRefresh func(accountID, refreshToken, accessToken string, expiresAt time.Time)
+
+	mu     sync.Mutex
+	tokens map[string]*Token
+}
+
+// NewClient 构造上游客户端，自动探测机器指纹与安装号。
+func NewClient() *Client {
+	id, _ := DetectIdentity()
+	return &Client{
+		AuthOrigin:  DefaultAuthOrigin,
+		APIOrigin:   DefaultAPIOrigin,
+		HTTP:        &http.Client{Timeout: 0},
+		Version:     DefaultClientVersion,
+		Platform:    nodePlatform(),
+		Arch:        nodeArch(),
+		Timezone:    detectTimezone(),
+		DeviceLabel: deviceLabel(nodePlatform()),
+		Identity:    id,
+		InstallID:   InstallID(),
+		tokens:      map[string]*Token{},
+	}
+}
+
+func deviceLabel(platform string) string {
+	switch platform {
+	case "win32":
+		return "Free Code on Windows"
+	case "darwin":
+		return "Free Code on macOS"
+	case "linux":
+		return "Free Code on Linux"
+	}
+	return "Free Code"
+}
+
+func detectTimezone() string {
+	if tz := strings.TrimSpace(loadLocalTimezone()); tz != "" {
+		return tz
+	}
+	return "UTC"
+}
+
+// clientHeaders 是桌面端 freeCodeClientHeaders 的同款客户端标识头。
+func (c *Client) clientHeaders() map[string]string {
+	h := map[string]string{
+		"user-agent":  "FreeCode/" + c.Version,
+		headerVersion: c.Version,
+		"accept":      "application/json",
+	}
+	if c.Platform != "" {
+		h["x-freecode-platform"] = c.Platform
+	}
+	if c.Arch != "" {
+		h["x-freecode-architecture"] = c.Arch
+	}
+	if c.DeviceLabel != "" {
+		h["x-freecode-device-label"] = c.DeviceLabel
+	}
+	if c.Timezone != "" {
+		h["x-freecode-timezone"] = c.Timezone
+	}
+	if c.InstallID != "" {
+		h[headerInstallation] = c.InstallID
+	}
+	if c.Identity != nil {
+		if enc, err := c.Identity.Encoded(); err == nil {
+			h[headerMachineIdentity] = enc
+		}
+	}
+	return h
+}
+
+// IdentityQuality 报告本机指纹质量（strong 才能过设备校验）。
+func (c *Client) IdentityQuality() string {
+	if c.Identity == nil {
+		return "weak"
+	}
+	return c.Identity.Quality
+}
+
+// --- token 缓存与刷新 ---
+
+func (c *Client) cachedToken(accountID string) *Token {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.tokens[accountID]
+}
+
+func (c *Client) storeToken(accountID string, t *Token) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.tokens == nil {
+		c.tokens = map[string]*Token{}
+	}
+	c.tokens[accountID] = t
+}
+
+func (c *Client) invalidateToken(accountID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if t := c.tokens[accountID]; t != nil {
+		t.AccessToken = ""
+		t.ExpiresAt = time.Time{}
+	}
+}
+
+// Token 返回可用的 access token，过期则先刷新。
+func (c *Client) Token(ctx context.Context, cred *Credential) (*Token, error) {
+	if cred == nil || cred.RefreshToken == "" || !cred.JWK.Valid() {
+		return nil, errors.New("账号凭据不完整")
+	}
+	if t := c.cachedToken(cred.ID); t != nil && t.AccessToken != "" && time.Until(t.ExpiresAt) > 30*time.Second {
+		return t, nil
+	}
+	return c.refreshToken(ctx, cred)
+}
+
+func (c *Client) refreshToken(ctx context.Context, cred *Credential) (*Token, error) {
+	tok, err := c.exchange(ctx, map[string]string{
+		"grant_type":    grantRefresh,
+		"refresh_token": cred.RefreshToken,
+		"client_id":     clientID,
+	}, cred.JWK)
+	if err != nil {
+		return nil, err
+	}
+	if tok.RefreshToken == "" {
+		tok.RefreshToken = cred.RefreshToken
+	}
+	c.storeToken(cred.ID, tok)
+	if c.OnRefresh != nil {
+		c.OnRefresh(cred.ID, tok.RefreshToken, tok.AccessToken, tok.ExpiresAt)
+	}
+	return tok, nil
+}
+
+// exchange 兑换 token（设备码 / refresh token 共用）。
+func (c *Client) exchange(ctx context.Context, form map[string]string, jwk *JWK) (*Token, error) {
+	url := c.AuthOrigin + pathToken
+	proof, err := jwk.Proof(http.MethodPost, url, "", time.Now())
+	if err != nil {
+		return nil, err
+	}
+	values := make([]string, 0, len(form)*2)
+	for k, v := range form {
+		values = append(values, k+"="+urlQueryEscape(v))
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(strings.Join(values, "&")))
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range c.clientHeaders() {
+		req.Header.Set(k, v)
+	}
+	req.Header.Set("content-type", "application/x-www-form-urlencoded")
+	req.Header.Set("dpop", proof)
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("token 请求失败: %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := readAllLimited(resp.Body, 1<<20)
+	if resp.StatusCode/100 != 2 {
+		return nil, newHTTPError("token 兑换", resp.StatusCode, body)
+	}
+	var out struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+		ExpiresIn    int    `json:"expires_in"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, fmt.Errorf("token 响应解析失败: %w", err)
+	}
+	if out.AccessToken == "" {
+		return nil, errors.New("上游未返回 access token")
+	}
+	ttl := time.Duration(out.ExpiresIn) * time.Second
+	if ttl <= 0 {
+		ttl = 30 * time.Minute
+	}
+	return &Token{
+		AccessToken:  out.AccessToken,
+		RefreshToken: out.RefreshToken,
+		ExpiresAt:    time.Now().Add(ttl),
+	}, nil
+}
+
+func (c *Client) httpClient() *http.Client {
+	if c.HTTP != nil {
+		return c.HTTP
+	}
+	return http.DefaultClient
+}
+
+// --- 带 DPoP 自证的请求 ---
+
+// transientAttempts 是传输层抖动（代理 EOF / 连接重置）的重试次数。
+const transientAttempts = 3
+
+// send 发起一次带 DPoP 自证与机器指纹头的请求。
+//
+// 传输层瞬时错误自动重试；401 刷新 token 重试一次；
+// 403 device_verification_required 先登记设备（/api/auth/get-session）再重试一次。
+func (c *Client) send(ctx context.Context, cred *Credential, method, origin, path string, body []byte, extra map[string]string) (*http.Response, error) {
+	if origin == "" {
+		origin = c.APIOrigin
+	}
+	resp, err := c.roundTrip(ctx, cred, method, origin, path, body, extra)
+	if err == nil {
+		return resp, nil
+	}
+	var httpErr *HTTPError
+	if !errors.As(err, &httpErr) {
+		return nil, err
+	}
+	if httpErr.Status == http.StatusUnauthorized {
+		c.invalidateToken(cred.ID)
+		if retried, rerr := c.roundTrip(ctx, cred, method, origin, path, body, extra); rerr == nil {
+			return retried, nil
+		}
+	}
+	if httpErr.Code == "device_verification_required" {
+		if _, serr := c.Session(ctx, cred); serr == nil {
+			if retried, rerr := c.roundTrip(ctx, cred, method, origin, path, body, extra); rerr == nil {
+				return retried, nil
+			}
+		}
+	}
+	return nil, err
+}
+
+// roundTrip 执行一次 HTTP 往返（含瞬时传输错误重试），非 2xx 返回 *HTTPError。
+func (c *Client) roundTrip(ctx context.Context, cred *Credential, method, origin, path string, body []byte, extra map[string]string) (*http.Response, error) {
+	url := origin + path
+	var lastErr error
+	for attempt := 0; attempt < transientAttempts; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(time.Duration(attempt) * 300 * time.Millisecond):
+			}
+		}
+		tok, err := c.Token(ctx, cred)
+		if err != nil {
+			return nil, err
+		}
+		proof, err := cred.JWK.Proof(method, url, tok.AccessToken, time.Now())
+		if err != nil {
+			return nil, err
+		}
+		var reader io.Reader
+		if body != nil {
+			reader = bytes.NewReader(body)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, url, reader)
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range c.clientHeaders() {
+			req.Header.Set(k, v)
+		}
+		for k, v := range extra {
+			req.Header.Set(k, v)
+		}
+		req.Header.Set("authorization", "DPoP "+tok.AccessToken)
+		req.Header.Set("dpop", proof)
+		if body != nil {
+			req.Header.Set("content-type", "application/json")
+		}
+		resp, err := c.httpClient().Do(req)
+		if err != nil {
+			if ctx.Err() != nil || !isTransient(err) {
+				return nil, err
+			}
+			lastErr = err
+			continue
+		}
+		if resp.StatusCode/100 == 2 {
+			return resp, nil
+		}
+		raw, _ := readAllLimited(resp.Body, 1<<20)
+		resp.Body.Close()
+		return nil, newHTTPError("上游请求", resp.StatusCode, raw)
+	}
+	return nil, fmt.Errorf("上游连接失败: %w", lastErr)
+}
+
+// isTransient 判定传输层瞬时错误（本地代理/上游偶发 EOF、连接重置）。
+func isTransient(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, marker := range []string{"eof", "connection reset", "broken pipe", "timeout", "connection refused", "tls handshake"} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
+}

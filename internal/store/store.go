@@ -1,0 +1,286 @@
+// Package store 是网关的状态文件：上游账号、下游密钥、模型目录缓存与设置。
+//
+// 单文件 JSON，0600 权限，写操作原子替换（临时文件 + rename）。
+// 状态里没有上游密码，只有轮换 refresh token 与绑定的 DPoP 私钥。
+package store
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"freecode2api/internal/freecode"
+)
+
+// Account 是一个上游账号。
+type Account struct {
+	ID           string        `json:"id"`
+	Name         string        `json:"name"`
+	Email        string        `json:"email,omitempty"`
+	UserID       string        `json:"userId,omitempty"`
+	RefreshToken string        `json:"refreshToken"`
+	DpopJWK      *freecode.JWK `json:"dpopJwk"`
+	Disabled     bool          `json:"disabled,omitempty"`
+	Blocked      bool          `json:"blocked,omitempty"`
+	BlockReason  string        `json:"blockReason,omitempty"`
+	LastError    string        `json:"lastError,omitempty"`
+	CreatedAt    int64         `json:"createdAt"`
+	LastUsedAt   int64         `json:"lastUsedAt,omitempty"`
+}
+
+// Credential 把账号转成上游客户端凭据。
+func (a *Account) Credential() *freecode.Credential {
+	return &freecode.Credential{ID: a.ID, RefreshToken: a.RefreshToken, JWK: a.DpopJWK}
+}
+
+// APIKey 是下游调用密钥。
+type APIKey struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Key       string `json:"key"`
+	CreatedAt int64  `json:"createdAt"`
+}
+
+// ModelsCache 是上游模型目录缓存（按账号归属）。
+type ModelsCache struct {
+	AccountID    string                  `json:"accountId,omitempty"`
+	Models       []freecode.CatalogModel `json:"models"`
+	DefaultModel string                  `json:"defaultModel"`
+	FetchedAt    int64                   `json:"fetchedAt"`
+}
+
+type stateFile struct {
+	Version       int          `json:"version"`
+	Accounts      []*Account   `json:"accounts"`
+	Keys          []*APIKey    `json:"keys"`
+	AdminPassword string       `json:"adminPassword,omitempty"`
+	Models        *ModelsCache `json:"models,omitempty"`
+}
+
+// Store 是状态文件的读写入口。
+type Store struct {
+	path string
+	mu   sync.Mutex
+	data stateFile
+}
+
+// Open 打开（或初始化）状态文件。
+func Open(path string) (*Store, error) {
+	s := &Store{path: path, data: stateFile{Version: 1}}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return s, s.saveLocked()
+		}
+		return nil, err
+	}
+	if err := json.Unmarshal(raw, &s.data); err != nil {
+		return nil, err
+	}
+	if s.data.Version == 0 {
+		s.data.Version = 1
+	}
+	return s, nil
+}
+
+// Path 返回状态文件路径。
+func (s *Store) Path() string { return s.path }
+
+func (s *Store) saveLocked() error {
+	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
+		return err
+	}
+	body, err := json.MarshalIndent(s.data, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := s.path + ".tmp"
+	if err := os.WriteFile(tmp, body, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, s.path)
+}
+
+// --- 账号 ---
+
+// Accounts 返回账号列表副本。
+func (s *Store) Accounts() []Account {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]Account, 0, len(s.data.Accounts))
+	for _, a := range s.data.Accounts {
+		out = append(out, *a)
+	}
+	return out
+}
+
+// Account 按 ID 查找账号。
+func (s *Store) Account(id string) (Account, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, a := range s.data.Accounts {
+		if a.ID == id {
+			return *a, true
+		}
+	}
+	return Account{}, false
+}
+
+// AddAccount 新增账号（同 refreshToken 视为已有账号）。
+func (s *Store) AddAccount(a Account) (Account, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, existing := range s.data.Accounts {
+		if existing.RefreshToken == a.RefreshToken {
+			return *existing, false, nil
+		}
+	}
+	if a.ID == "" {
+		a.ID = "acc_" + randomHex(6)
+	}
+	if a.CreatedAt == 0 {
+		a.CreatedAt = time.Now().Unix()
+	}
+	stored := a
+	s.data.Accounts = append(s.data.Accounts, &stored)
+	return stored, true, s.saveLocked()
+}
+
+// UpdateAccount 修改账号字段（fn 返回 false 表示不保存）。
+func (s *Store) UpdateAccount(id string, fn func(a *Account) bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, a := range s.data.Accounts {
+		if a.ID != id {
+			continue
+		}
+		if !fn(a) {
+			return nil
+		}
+		return s.saveLocked()
+	}
+	return errors.New("账号不存在")
+}
+
+// DeleteAccount 删除账号，返回是否命中。
+func (s *Store) DeleteAccount(id string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, a := range s.data.Accounts {
+		if a.ID == id {
+			s.data.Accounts = append(s.data.Accounts[:i], s.data.Accounts[i+1:]...)
+			return true, s.saveLocked()
+		}
+	}
+	return false, nil
+}
+
+// --- 下游密钥 ---
+
+// HasKeys 报告是否已签发过密钥。
+func (s *Store) HasKeys() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.data.Keys) > 0
+}
+
+// Keys 返回密钥列表。
+func (s *Store) Keys() []APIKey {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]APIKey, 0, len(s.data.Keys))
+	for _, k := range s.data.Keys {
+		out = append(out, *k)
+	}
+	return out
+}
+
+// CreateKey 签发一个新密钥。
+func (s *Store) CreateKey(name string) (APIKey, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if name == "" {
+		name = "default"
+	}
+	k := &APIKey{ID: "key_" + randomHex(4), Name: name, Key: "fc-" + randomHex(24), CreatedAt: time.Now().Unix()}
+	s.data.Keys = append(s.data.Keys, k)
+	return *k, s.saveLocked()
+}
+
+// DeleteKey 删除密钥。
+func (s *Store) DeleteKey(id string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, k := range s.data.Keys {
+		if k.ID == id {
+			s.data.Keys = append(s.data.Keys[:i], s.data.Keys[i+1:]...)
+			return true, s.saveLocked()
+		}
+	}
+	return false, nil
+}
+
+// ValidKey 校验下游密钥。
+func (s *Store) ValidKey(key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, k := range s.data.Keys {
+		if k.Key == key {
+			return true
+		}
+	}
+	return false
+}
+
+// --- 设置 ---
+
+// AdminPassword 返回管理口令（空表示仅回环可用）。
+func (s *Store) AdminPassword() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.data.AdminPassword
+}
+
+// SetAdminPassword 设置管理口令。
+func (s *Store) SetAdminPassword(pw string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.data.AdminPassword = pw
+	return s.saveLocked()
+}
+
+// --- 模型目录 ---
+
+// Models 返回缓存的模型目录（可能为 nil）。
+func (s *Store) Models() *ModelsCache {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.data.Models == nil {
+		return nil
+	}
+	clone := *s.data.Models
+	clone.Models = append([]freecode.CatalogModel(nil), s.data.Models.Models...)
+	return &clone
+}
+
+// SaveModels 保存模型目录缓存。
+func (s *Store) SaveModels(cache ModelsCache) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cache.FetchedAt = time.Now().Unix()
+	s.data.Models = &cache
+	return s.saveLocked()
+}
+
+func randomHex(n int) string {
+	b := make([]byte, (n+1)/2)
+	if _, err := rand.Read(b); err != nil {
+		panic("crypto/rand 不可用: " + err.Error())
+	}
+	return hex.EncodeToString(b)[:n]
+}
