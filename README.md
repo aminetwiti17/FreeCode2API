@@ -76,6 +76,39 @@ print(client.chat.completions.create(
 ).choices[0].message.content)
 ```
 
+## 部署
+
+### Docker
+
+```bash
+docker build -t freecode2api .
+docker run -d --name freecode2api -p 10088:10088 \
+  -v freecode2api-data:/data \
+  -e FREECODE2API_ADMIN_PASSWORD=<管理口令> \
+  freecode2api
+```
+
+镜像里 `FREECODE2API_HOST=0.0.0.0`、状态文件固定放 `/data/freecode2api-data.json`（挂卷持久化）。
+
+### Altare 容器（Go 机器）
+
+```bash
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o bin/freecode2api-linux .
+altr go -d --json                       # 起一台 Debian 13 容器
+altr go cp bin/freecode2api-linux <机器>:/root/freecode2api
+altr go expose <机器> 10088 --restart   # 公网 https 地址
+altr go exec <机器> -- 'cat /etc/machine-id || head -c 16 /dev/urandom | od -An -tx1 | tr -d " \n" > /etc/machine-id'
+altr go exec <机器> -- 'chmod +x /root/freecode2api && FREECODE2API_HOST=0.0.0.0 \
+  FREECODE2API_DATA_PATH=/root/freecode2api-data/state.json \
+  FREECODE2API_ADMIN_PASSWORD=<管理口令> nohup /root/freecode2api > /root/gw.log 2>&1 &'
+```
+
+> 容器里 **必须有 `/etc/machine-id`**（Debian 容器默认可能没有）：上游要求
+> 机器指纹 `quality=strong`，Linux 下的 strong 来源就是 `/etc/machine-id` 或
+> `/sys/class/dmi/id/product_uuid`；两者都拿不到时推理会被 `403 device_verification_required` 拒绝。
+> 起来后在容器里用回环地址走一次设备登录（`POST /api/accounts/device` + 浏览器输码），
+> 或把本机状态文件拷进去（注意 refresh token 会轮换，别让两台机器共用同一个）。
+
 ## 接口清单
 
 | 方法 | 路径 | 说明 |
