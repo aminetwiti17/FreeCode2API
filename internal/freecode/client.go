@@ -74,6 +74,10 @@ type Client struct {
 	// OnRefresh 在 refresh token 轮换（或首次兑换）后被调用，用于回写状态文件。
 	OnRefresh func(accountID, refreshToken, accessToken string, expiresAt time.Time)
 
+	// HTTPFor 按账号返回专属出口的 http.Client（nil 表示走默认出口）。
+	// 号池按账号绑代理，代理池在 server 层。
+	HTTPFor func(accountID string) *http.Client
+
 	mu     sync.Mutex
 	tokens map[string]*Token
 }
@@ -191,7 +195,7 @@ func (c *Client) Token(ctx context.Context, cred *Credential) (*Token, error) {
 }
 
 func (c *Client) refreshToken(ctx context.Context, cred *Credential) (*Token, error) {
-	tok, err := c.exchange(ctx, map[string]string{
+	tok, err := c.exchange(ctx, cred, map[string]string{
 		"grant_type":    grantRefresh,
 		"refresh_token": cred.RefreshToken,
 		"client_id":     clientID,
@@ -210,7 +214,7 @@ func (c *Client) refreshToken(ctx context.Context, cred *Credential) (*Token, er
 }
 
 // exchange 兑换 token（设备码 / refresh token 共用）。
-func (c *Client) exchange(ctx context.Context, form map[string]string, jwk *JWK) (*Token, error) {
+func (c *Client) exchange(ctx context.Context, cred *Credential, form map[string]string, jwk *JWK) (*Token, error) {
 	url := c.AuthOrigin + pathToken
 	proof, err := jwk.Proof(http.MethodPost, url, "", time.Now())
 	if err != nil {
@@ -229,7 +233,7 @@ func (c *Client) exchange(ctx context.Context, form map[string]string, jwk *JWK)
 	}
 	req.Header.Set("content-type", "application/x-www-form-urlencoded")
 	req.Header.Set("dpop", proof)
-	resp, err := c.httpClient().Do(req)
+	resp, err := c.httpClientFor(cred.ID).Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("token 请求失败: %w", err)
 	}
@@ -261,6 +265,16 @@ func (c *Client) exchange(ctx context.Context, form map[string]string, jwk *JWK)
 }
 
 func (c *Client) httpClient() *http.Client {
+	return c.httpClientFor("")
+}
+
+// httpClientFor 选择某个账号的出口客户端：账号专属代理优先，其次默认客户端。
+func (c *Client) httpClientFor(accountID string) *http.Client {
+	if c.HTTPFor != nil && accountID != "" {
+		if hc := c.HTTPFor(accountID); hc != nil {
+			return hc
+		}
+	}
 	if c.HTTP != nil {
 		return c.HTTP
 	}
@@ -343,7 +357,7 @@ func (c *Client) roundTrip(ctx context.Context, cred *Credential, method, origin
 		if body != nil {
 			req.Header.Set("content-type", "application/json")
 		}
-		resp, err := c.httpClient().Do(req)
+		resp, err := c.httpClientFor(cred.ID).Do(req)
 		if err != nil {
 			if ctx.Err() != nil || !isTransient(err) {
 				return nil, err

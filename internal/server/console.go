@@ -80,6 +80,19 @@ const consoleHTML = `<!doctype html>
   </section>
 
   <section>
+    <h2>出口代理池</h2>
+    <div class="row" style="margin-bottom:8px">
+      <button class="ghost" onclick="assignProxies()">按池分配出口</button>
+      <button class="ghost" onclick="checkProxies()">探测出口</button>
+      <span id="proxyMeta" class="muted"></span>
+    </div>
+    <table>
+      <thead><tr><th>出口</th><th>状态</th><th>绑定账号</th><th>最近失败</th></tr></thead>
+      <tbody id="proxies"></tbody>
+    </table>
+  </section>
+
+  <section>
     <h2>模型</h2>
     <div class="row" style="margin-bottom:8px">
       <button class="ghost" onclick="refreshModels()">刷新模型目录</button>
@@ -132,6 +145,7 @@ async function refresh() {
       st.version + ' · 指纹 ' + st.identityQuality + ' · 账号 ' + st.accounts.length + ' · 密钥 ' + st.keys + ' · 模型 ' + st.models.length;
     renderAccounts(st.accounts);
     renderModels(st.models, st.defaultModel, st.modelsFetchedAt);
+    refreshProxies();
   } catch (e) { document.getElementById('summary').textContent = '需要管理口令：' + e.message; }
   refreshKeys(); refreshLogs();
   refreshDevice();
@@ -150,6 +164,34 @@ function renderAccounts(list) {
       '<button class="danger" onclick="delAccount(' + JSON.stringify(a.id) + ')">删除</button></td></tr>';
   }).join('') || '<tr><td colspan="6" class="muted">还没有账号，点上面的「设备登录」开始。</td></tr>';
 }
+async function refreshProxies() {
+  try {
+    const data = await api('/api/proxies');
+    document.getElementById('proxyMeta').textContent = data.configured
+      ? '池 ' + data.poolSize + ' 条 · 冷却 ' + data.cooling + ' · 走全局出口的账号 ' + data.globalEgress
+      : '未配置代理池（FREECODE2API_PROXIES / FREECODE2API_PROXIES_FILE）';
+    document.getElementById('proxies').innerHTML = (data.exits || []).map(e => {
+      const tags = [];
+      if (e.coolingUntil) tags.push('<span class="tag warn">冷却至 ' + tm(e.coolingUntil) + '</span>');
+      else tags.push('<span class="tag ok">可用</span>');
+      if (e.fails) tags.push('<span class="tag warn">连续失败 ' + e.fails + '</span>');
+      return '<tr><td><code>' + esc(e.label) + '</code></td><td>' + tags.join(' ') + '</td><td>' +
+        esc((e.accounts || []).join(', ') || '（未绑定）') + '</td><td class="muted">' + esc(e.reason || '') + '</td></tr>';
+    }).join('') || '<tr><td colspan="4" class="muted">还没有出口。</td></tr>';
+  } catch (e) {}
+}
+async function assignProxies() {
+  try { const r = await api('/api/proxies/assign', { method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}' }); alert('已分配 ' + r.assigned + ' 个账号'); refresh(); }
+  catch (e) { alert(e.message); }
+}
+async function checkProxies() {
+  try {
+    const r = await api('/api/proxies/check', { method: 'POST', headers: {'Content-Type':'application/json'}, body: '{"force":true}' });
+    alert((r.results || []).map(x => (x.ok ? '✓ ' : '✗ ') + x.label + (x.error ? ' — ' + x.error : '')).join('\n') || '池里没有出口');
+    refreshProxies();
+  } catch (e) { alert(e.message); }
+}
+
 function renderModels(models, def, fetchedAt) {
   document.getElementById('modelMeta').textContent = '默认 ' + def + ' · 更新于 ' + tm(fetchedAt);
   document.getElementById('models').innerHTML = models.map(m => '<code>' + esc(m.id) + '</code> ' + esc(m.label || '')).join(' · ');

@@ -2,15 +2,18 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"freecode2api/internal/freecode"
+	"freecode2api/internal/proxy"
 	"freecode2api/internal/store"
 )
 
@@ -580,5 +583,166 @@ func TestLogoEndpoints(t *testing.T) {
 	resp := h.do(t, http.MethodGet, "/", "")
 	if body := readBody(t, resp); !strings.Contains(body, `src="/logo.svg"`) {
 		t.Fatal("控制台未引用 logo")
+	}
+}
+
+// newRecordingProxy 起一个能真实转发的普通 HTTP 代理（记录是否被用到）。
+func newRecordingProxy(t *testing.T) (string, *int32) {
+	t.Helper()
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		if !r.URL.IsAbs() {
+			http.Error(w, "not a proxy request", http.StatusBadRequest)
+			return
+		}
+		out := r.Clone(r.Context())
+		out.RequestURI = ""
+		resp, err := http.DefaultTransport.RoundTrip(out)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		for k, vs := range resp.Header {
+			for _, v := range vs {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL, &hits
+}
+
+func TestAccountProxyIsUsedForUpstream(t *testing.T) {
+	h := newHarness(t, 1)
+	proxyURL, hits := newRecordingProxy(t)
+	acct := h.store.Accounts()[0]
+	if err := h.store.UpdateAccount(acct.ID, func(a *store.Account) bool {
+		a.Proxy = proxyURL
+		return true
+	}); err != nil {
+		t.Fatalf("绑定出口失败: %v", err)
+	}
+
+	resp := h.do(t, http.MethodPost, "/v1/chat/completions",
+		`{"model":"free","messages":[{"role":"user","content":"hi"}]}`)
+	if resp.StatusCode != 200 {
+		body := readBody(t, resp)
+		t.Fatalf("走代理后请求应成功，得到 %d: %s", resp.StatusCode, body)
+	}
+	if atomic.LoadInt32(hits) == 0 {
+		t.Fatal("账号绑定了出口，但上游请求没有走该出口")
+	}
+	// 出口健康台账应记为成功（连续失败 0）。
+	if fails := h.srv.proxies.health.Fails(proxy.EgressKey(proxyURL)); fails != 0 {
+		t.Fatalf("成功调用后出口失败计数应为 0，得到 %d", fails)
+	}
+}
+
+func TestProxyPoolEndpoints(t *testing.T) {
+	t.Setenv("FREECODE2API_PROXIES", "http://127.0.0.1:18080\nhttp://127.0.0.1:18081")
+	h := newHarness(t, 2)
+
+	// 建号时已按池轮询分配出口。
+	accounts := h.store.Accounts()
+	if len(accounts) != 2 {
+		t.Fatalf("账号数不对: %d", len(accounts))
+	}
+	for _, a := range accounts {
+		if a.Proxy == "" {
+			t.Fatalf("新账号应自动分到出口: %+v", a)
+		}
+	}
+	if accounts[0].Proxy == accounts[1].Proxy {
+		t.Fatalf("两条账号应分到不同出口（轮询），得到 %s / %s", accounts[0].Proxy, accounts[1].Proxy)
+	}
+
+	body := readBody(t, h.do(t, http.MethodGet, "/api/proxies", ""))
+	if !strings.Contains(body, `"configured":true`) || !strings.Contains(body, `"poolSize":2`) {
+		t.Fatalf("/api/proxies 响应不对: %s", body)
+	}
+	if strings.Contains(body, "18080") == false {
+		t.Fatalf("/api/proxies 未列出口: %s", body)
+	}
+
+	// 清掉一条账号的出口后 assign 应补回来。
+	if err := h.store.UpdateAccount(accounts[0].ID, func(a *store.Account) bool { a.Proxy = ""; return true }); err != nil {
+		t.Fatalf("清出口失败: %v", err)
+	}
+	assign := readBody(t, h.do(t, http.MethodPost, "/api/proxies/assign", `{}`))
+	if !strings.Contains(assign, `"assigned":1`) {
+		t.Fatalf("assign 应补 1 条出口: %s", assign)
+	}
+}
+
+func TestAssignWithoutPoolRejected(t *testing.T) {
+	h := newHarness(t, 1)
+	resp := h.do(t, http.MethodPost, "/api/proxies/assign", `{}`)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("未配置代理池应 400，得到 %d: %s", resp.StatusCode, readBody(t, resp))
+	}
+}
+
+func TestAccountProxyPatchValidates(t *testing.T) {
+	h := newHarness(t, 1)
+	acct := h.store.Accounts()[0]
+	req, _ := http.NewRequest(http.MethodPatch, h.ts.URL+"/api/accounts/"+acct.ID,
+		strings.NewReader(`{"proxy":"socks5://user:pw@127.0.0.1:1080"}`))
+	req.Header.Set("content-type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("绑定出口请求失败: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("绑定合法出口应 200，得到 %d", resp.StatusCode)
+	}
+	if got, _ := h.store.Account(acct.ID); got.Proxy != "socks5://user:pw@127.0.0.1:1080" {
+		t.Fatalf("出口未写入账号: %+v", got)
+	}
+
+	badReq, _ := http.NewRequest(http.MethodPatch, h.ts.URL+"/api/accounts/"+acct.ID, strings.NewReader(`{"proxy":"ftp://x:1"}`))
+	badReq.Header.Set("content-type", "application/json")
+	badResp, err := http.DefaultClient.Do(badReq)
+	if err != nil {
+		t.Fatalf("非法出口请求失败: %v", err)
+	}
+	defer badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("非法出口应 400，得到 %d", badResp.StatusCode)
+	}
+	if got, _ := h.store.Account(acct.ID); got.Proxy != "socks5://user:pw@127.0.0.1:1080" {
+		t.Fatalf("非法出口不应覆盖原绑定: %+v", got)
+	}
+}
+
+func TestPoolSkipsAccountWithCoolingProxy(t *testing.T) {
+	proxyA, _ := newRecordingProxy(t)
+	proxyB, _ := newRecordingProxy(t)
+	t.Setenv("FREECODE2API_PROXIES", proxyA+"\n"+proxyB)
+	h := newHarness(t, 2)
+	accounts := h.store.Accounts()
+
+	// 让第一个账号的出口进入冷却：调度应优先另一个账号。
+	h.srv.proxies.report(accounts[0].Proxy, errors.New("出口断了"))
+	if !h.srv.proxies.cooling(accounts[0].Proxy) {
+		t.Fatal("出口应处于冷却")
+	}
+	resp := h.do(t, http.MethodPost, "/v1/chat/completions",
+		`{"model":"free","messages":[{"role":"user","content":"hi"}]}`)
+	if resp.StatusCode != 200 {
+		t.Fatalf("请求应成功，得到 %d: %s", resp.StatusCode, readBody(t, resp))
+	}
+	logs := h.srv.logs.Recent(1)
+	if len(logs) != 1 || logs[0].Account != accounts[1].ID {
+		t.Fatalf("应优先使用出口未冷却的账号 %s，实际 %+v", accounts[1].ID, logs)
+	}
+	// 冷却清除后两个账号都能用。
+	h.srv.proxies.report(accounts[0].Proxy, nil)
+	if h.srv.proxies.cooling(accounts[0].Proxy) {
+		t.Fatal("出口成功后应解除冷却")
 	}
 }

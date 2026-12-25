@@ -53,6 +53,45 @@ func (p *Pool) Pick(exclude map[string]bool) *store.Account {
 	return nil
 }
 
+// PickSkipping 在 Pick 的基础上跳过 skip 判定为不可用的账号
+// （例如账号绑定的出口代理正在冷却）；全部被跳过时退回 Pick，避免整池饿死。
+func (p *Pool) PickSkipping(exclude map[string]bool, skip func(a *store.Account) bool) *store.Account {
+	if skip == nil {
+		return p.Pick(exclude)
+	}
+	accounts := p.st.Accounts()
+	if len(accounts) == 0 {
+		return nil
+	}
+	p.mu.Lock()
+	now := time.Now()
+	try := func(applySkip bool) *store.Account {
+		total := len(accounts)
+		for i := 0; i < total; i++ {
+			idx := (p.cursor + i) % total
+			a := &accounts[idx]
+			if exclude[a.ID] || a.Disabled || a.Blocked {
+				continue
+			}
+			if until, ok := p.cooldownUntil[a.ID]; ok && now.Before(until) {
+				continue
+			}
+			if applySkip && skip(a) {
+				continue
+			}
+			p.cursor = (idx + 1) % total
+			return a
+		}
+		return nil
+	}
+	acct := try(true)
+	if acct == nil {
+		acct = try(false)
+	}
+	p.mu.Unlock()
+	return acct
+}
+
 // Cooldown 让账号进入冷却（Retry-After 或退避）。
 func (p *Pool) Cooldown(id string, d time.Duration, reason string) {
 	p.mu.Lock()

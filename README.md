@@ -33,6 +33,7 @@
 | 双协议 | OpenAI `/v1/chat/completions`（含工具调用 / 流式 / usage）；Anthropic `/v1/messages`（SSE 原样透传） |
 | 协议对齐 | `Authorization: DPoP <token>` + `DPoP` 自证（RFC 9449，ES256）+ `x-freecode-machine-identity` 机器指纹 + 桌面端客户端头 |
 | 号池治理 | 轮询、失败换号、冷却退避、凭据/策略失败自动封禁 |
+| 出口代理池 | 按账号绑出口（轮询分配）、出口健康冷却、CONNECT/SOCKS5 预检（缓存+去重）、按出口分桶复用 `http.Client` |
 | 账号接入 | 设备登录（控制台一键）、`/api/accounts/desktop-import` 导入桌面端明文凭据 |
 | 模型目录 | 上游 `/api/workspace/funded-models` 缓存 10 分钟，`/v1/models` 输出 |
 | 控制台 | 内嵌单页 UI：账号 / 模型 / 密钥 / 请求日志 |
@@ -126,10 +127,30 @@ altr go exec <机器> -- 'chmod +x /root/freecode2api && FREECODE2API_HOST=0.0.0
 | GET/POST/DELETE | `/api/keys[/{id}]` | 下游密钥管理 |
 | POST | `/api/models/refresh` | 立即刷新模型目录 |
 | GET | `/api/logs` | 最近 200 条请求日志 |
+| GET | `/api/proxies` | 出口代理池：池内出口、健康状态、账号绑定 |
+| POST | `/api/proxies/assign` | 给未绑定的账号按池轮询分配出口（`{"override":true}` 覆盖已有绑定） |
+| POST | `/api/proxies/check` | 预检全部出口（`{"force":true}` 绕过 10 分钟缓存） |
 
 上游模型 ID：`free`（默认，DeepSeek 4.1 Flash 12-14）、`gemini-neon`（Gemini Helium），
 以及账号目录里出现的 `muse-ember` / `gpt-astra` / `ergo`。
 请求体里写 `free` 或 `freecode/free` 均可（前缀会被剥离）。
+
+## 出口代理池
+
+上游按出口 IP 做风控与限流，所以号池按**账号**绑出口，而不是全局限一条代理：
+
+- **配置**：`FREECODE2API_PROXIES`（或 `FREECODE2API_PROXIES_FILE`）。新账号入池时按池轮询分配一条；
+  启动时会给还没有出口的存量账号补齐；也可用控制台「出口代理池 → 按池分配出口」或
+  `PATCH /api/accounts/{id}` `{"proxy":"socks5://user:pw@host:1080"}`（空串 = 回到默认出口）显式绑定。
+- **分桶复用**：同一条出口共用一个 `http.Client`，其 `Transport` 的连接池按出口聚合
+  （`http`/`https` 走标准库 CONNECT，`socks5`/`socks5h` 走内置 SOCKS5 拨号器，支持用户名密码认证）。
+  不再被任何账号使用的出口客户端会被回收并关闭空闲连接。
+- **健康台账**：传输层失败（多为出口问题）记到出口账上，连续失败按 30s → 1m → 2m … 10m 指数退避冷却；
+  一次成功立刻清零。调度时**优先避开冷却中的出口**（`PickSkipping`），全部冷却时退回普通轮询，
+  不会把账号本身标黑。
+- **预检**：`POST /api/proxies/check` 对全部出口发 CONNECT（http/https）或 SOCKS5 握手（socks5），
+  结果缓存 10 分钟、并发预检合并成一次拨号；`force: true` 强制重探。
+- 没有配置代理池时，请求走 Go 默认出口（若设了 `HTTPS_PROXY` 等环境变量则走它）。
 
 ## 鉴权约定
 
@@ -150,6 +171,8 @@ altr go exec <机器> -- 'chmod +x /root/freecode2api && FREECODE2API_HOST=0.0.0
 | `FREECODE2API_CLIENT_VERSION` | `0.1.0-rc.2035` | 发给上游的 `x-freecode-version` / User-Agent 版本号 |
 | `FREECODE2API_AUTH_URL` | `https://auth.freecode.sh` | 授权服务地址 |
 | `FREECODE2API_API_URL` | `https://api.freecode.sh` | 业务 API 地址 |
+| `FREECODE2API_PROXIES` | 空 | 出口代理池（换行/逗号分隔；支持 `http://`、`https://`、`socks5://`、`socks5h://`，也接受裸 `host:port`） |
+| `FREECODE2API_PROXIES_FILE` | 空 | 代理池文件路径（`FREECODE2API_PROXIES` 为空时读取，每行一条，`#` 注释） |
 | `FREECODE2API_ALLOW_INSECURE` / `-allow-insecure` | `false` | 允许非回环 + 无管理口令 |
 
 ## 逆向结论（协议面）
@@ -191,6 +214,7 @@ make live    # 可选：真实上游冒烟（需 FREECODE_LIVE_CRED=<凭据文�
 
 ```text
 internal/freecode   上游客户端：DPoP / 机器指纹 / token 刷新 / 设备流 / 端点
+internal/proxy      出口代理池：解析 / 轮询 / 健康台账 / CONNECT+SOCKS5 预检 / 分桶 Client
 internal/store      状态文件：账号、密钥、模型缓存、设置
 internal/pool       号池运行时：轮询、冷却、失败换号
 internal/gateway    协议翻译：OpenAI ⇄ Anthropic（请求 / 响应 / SSE）

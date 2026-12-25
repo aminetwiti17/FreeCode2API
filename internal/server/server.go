@@ -3,6 +3,7 @@ package server
 
 import (
 	"encoding/json"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -22,6 +23,9 @@ type Server struct {
 
 	startAt time.Time
 	logs    *logRing
+
+	// proxies 是出口代理池运行时（账号级出口绑定 / 健康台账 / 预检）。
+	proxies *proxyManager
 
 	mu    sync.Mutex
 	flows map[string]*deviceFlow
@@ -47,6 +51,21 @@ func New(cfg Config) *Server {
 		startAt: time.Now(),
 		logs:    newLogRing(300),
 		flows:   map[string]*deviceFlow{},
+		proxies: newProxyManager(),
+	}
+	// 按账号绑出口：账号有 Proxy 就走该出口，否则走默认（或环境变量全局代理）。
+	s.Client.HTTPFor = func(accountID string) *http.Client {
+		acct, ok := s.Store.Account(accountID)
+		if !ok || acct.Proxy == "" {
+			return nil
+		}
+		return s.proxies.clientFor(acct.Proxy)
+	}
+	if s.proxies.configured() {
+		log.Printf("代理池已配置：%d 条出口（按账号绑定，未绑定的走默认出口）", s.proxies.pool.Len())
+		if n := s.proxies.assignMissing(s.Store, false); n > 0 {
+			log.Printf("为 %d 个存量账号分配了出口", n)
+		}
 	}
 	s.Client.OnRefresh = func(accountID, refreshToken, _ string, _ time.Time) {
 		_ = s.Store.UpdateAccount(accountID, func(a *store.Account) bool {
@@ -84,6 +103,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/keys", s.withAdminAuth(s.handleKeys))
 	mux.HandleFunc("/api/keys/", s.withAdminAuth(s.handleKeyItem))
 	mux.HandleFunc("/api/models/refresh", s.withAdminAuth(s.handleModelsRefresh))
+	mux.HandleFunc("/api/proxies", s.withAdminAuth(s.handleProxies))
+	mux.HandleFunc("/api/proxies/assign", s.withAdminAuth(s.handleProxyAssign))
+	mux.HandleFunc("/api/proxies/check", s.withAdminAuth(s.handleProxyCheck))
 	mux.HandleFunc("/api/logs", s.withAdminAuth(s.handleLogs))
 	return mux
 }
@@ -117,12 +139,15 @@ func (s *Server) upstreamCall(fn func(acct *store.Account) (*http.Response, erro
 	excluded := map[string]bool{}
 	var lastErr error
 	for attempt := 0; attempt < maxAccountAttempts; attempt++ {
-		acct := s.Pool.Pick(excluded)
+		acct := s.Pool.PickSkipping(excluded, func(a *store.Account) bool {
+			return s.proxies.cooling(a.Proxy)
+		})
 		if acct == nil {
 			break
 		}
 		resp, err := fn(acct)
 		if err == nil {
+			s.proxies.report(acct.Proxy, nil)
 			s.Pool.OK(acct.ID)
 			_ = s.Store.UpdateAccount(acct.ID, func(a *store.Account) bool {
 				a.LastUsedAt = time.Now().Unix()
@@ -135,9 +160,13 @@ func (s *Server) upstreamCall(fn func(acct *store.Account) (*http.Response, erro
 		excluded[acct.ID] = true
 		httpErr, ok := err.(*freecode.HTTPError)
 		if !ok {
+			// 传输层失败（多为出口问题）：记到出口账上并换号换出口。
+			s.proxies.report(acct.Proxy, err)
 			s.Pool.Note(acct.ID, err.Error())
 			continue
 		}
+		// 拿到上游响应说明出口是通的。
+		s.proxies.report(acct.Proxy, nil)
 		switch {
 		case httpErr.Status == http.StatusUnauthorized ||
 			(httpErr.Status == http.StatusForbidden && httpErr.Code != "device_verification_required" && httpErr.Code != "session_busy"):

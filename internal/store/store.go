@@ -25,6 +25,7 @@ type Account struct {
 	UserID       string        `json:"userId,omitempty"`
 	RefreshToken string        `json:"refreshToken"`
 	DpopJWK      *freecode.JWK `json:"dpopJwk"`
+	Proxy        string        `json:"proxy,omitempty"`
 	Disabled     bool          `json:"disabled,omitempty"`
 	Blocked      bool          `json:"blocked,omitempty"`
 	BlockReason  string        `json:"blockReason,omitempty"`

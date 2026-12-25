@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"freecode2api/internal/freecode"
+	"freecode2api/internal/proxy"
 	"freecode2api/internal/store"
 )
 
@@ -116,17 +118,28 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"deleted": id})
 	case http.MethodPatch:
 		var body struct {
-			Disabled *bool `json:"disabled"`
-			Unblock  bool  `json:"unblock"`
+			Disabled *bool   `json:"disabled"`
+			Unblock  bool    `json:"unblock"`
+			Proxy    *string `json:"proxy"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeOpenAIErr(w, http.StatusBadRequest, "请求体解析失败", "invalid_request_error")
 			return
 		}
+		if body.Proxy != nil && strings.TrimSpace(*body.Proxy) != "" {
+			if _, perr := proxy.Parse(*body.Proxy); perr != nil {
+				writeOpenAIErr(w, http.StatusBadRequest, "代理串非法："+perr.Error(), "invalid_request_error")
+				return
+			}
+		}
 		err := s.Store.UpdateAccount(id, func(a *store.Account) bool {
 			changed := false
 			if body.Disabled != nil && a.Disabled != *body.Disabled {
 				a.Disabled = *body.Disabled
+				changed = true
+			}
+			if body.Proxy != nil && a.Proxy != strings.TrimSpace(*body.Proxy) {
+				a.Proxy = strings.TrimSpace(*body.Proxy)
 				changed = true
 			}
 			if body.Unblock && (a.Blocked || a.BlockReason != "") {
@@ -143,6 +156,9 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request) {
 		}
 		if body.Unblock {
 			s.Pool.Reset(id)
+		}
+		if body.Proxy != nil {
+			s.proxies.prune(s.Store.Accounts())
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"updated": id})
 	default:
@@ -275,6 +291,7 @@ func (s *Server) enrollAccount(ctx context.Context, refreshToken string, jwk *fr
 		UserID:       session.UserID,
 		RefreshToken: refreshToken,
 		DpopJWK:      jwk,
+		Proxy:        s.proxies.nextForNewAccount(),
 	})
 	if err != nil {
 		return nil, err
@@ -434,6 +451,18 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"logs": s.logs.Recent(200)})
+}
+
+// jsonDecodeBody 解析可选的 JSON 请求体（空体不算错）。
+func jsonDecodeBody(r *http.Request, v any) error {
+	if r.Body == nil {
+		return nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil || len(strings.TrimSpace(string(raw))) == 0 {
+		return nil
+	}
+	return json.Unmarshal(raw, v)
 }
 
 func randomID(n int) string {

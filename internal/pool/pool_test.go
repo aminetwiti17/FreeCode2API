@@ -105,3 +105,23 @@ func TestBlockRecordsReason(t *testing.T) {
 		t.Fatalf("Block 应记录原因，得到 %q", reason)
 	}
 }
+
+func TestPickSkippingFallsBackWhenAllSkipped(t *testing.T) {
+	p, st := newPool(t, "a", "b")
+	accounts := st.Accounts()
+	// 只有 b 被 skip 时选到 a。
+	onlyB := map[string]bool{accounts[1].ID: true}
+	acct := p.PickSkipping(nil, func(a *store.Account) bool { return onlyB[a.ID] })
+	if acct == nil || acct.RefreshToken != "a" {
+		t.Fatalf("应跳过被 skip 的账号，得到 %+v", acct)
+	}
+	// 全部被 skip 时退回普通选择，避免整池饿死。
+	everyone := map[string]bool{accounts[0].ID: true, accounts[1].ID: true}
+	if got := p.PickSkipping(nil, func(a *store.Account) bool { return everyone[a.ID] }); got == nil {
+		t.Fatal("全部被 skip 时应退回 Pick，不能返回 nil")
+	}
+	// 仍遵守 exclude。
+	if got := p.PickSkipping(map[string]bool{accounts[0].ID: true, accounts[1].ID: true}, func(a *store.Account) bool { return true }); got != nil {
+		t.Fatalf("全部被排除时应返回 nil，得到 %+v", got)
+	}
+}
