@@ -18,24 +18,40 @@ func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 				next(w, r)
 				return
 			}
-			writeOpenAIErr(w, http.StatusServiceUnavailable,
+			writeDataErr(w, r, http.StatusServiceUnavailable,
 				"网关尚未签发 API 密钥，请先在本机控制台创建密钥", "setup_required")
 			return
 		}
 		key := extractAPIKey(r)
 		if key == "" {
-			writeOpenAIErr(w, http.StatusUnauthorized, "缺少 API 密钥", "invalid_request_error")
+			writeDataErr(w, r, http.StatusUnauthorized, "缺少 API 密钥", "invalid_request_error")
 			return
 		}
 		if !s.Store.ValidKey(key) {
-			writeOpenAIErr(w, http.StatusUnauthorized, "API 密钥无效或已停用", "invalid_request_error")
+			writeDataErr(w, r, http.StatusUnauthorized, "API 密钥无效或已停用", "invalid_request_error")
 			return
 		}
 		next(w, r)
 	}
 }
 
+// writeDataErr 按客户端协议面写错误：/v1beta（Gemini）用 Gemini 形状，其余用 OpenAI 形状。
+func writeDataErr(w http.ResponseWriter, r *http.Request, status int, message, code string) {
+	if strings.HasPrefix(r.URL.Path, "/v1beta/") {
+		writeGeminiErr(w, status, message, "")
+		return
+	}
+	writeOpenAIErr(w, status, message, code)
+}
+
 func extractAPIKey(r *http.Request) string {
+	// Gemini SDK 默认把密钥放在 x-goog-api-key 头或 ?key= 查询参数。
+	if key := strings.TrimSpace(r.Header.Get("x-goog-api-key")); key != "" {
+		return key
+	}
+	if key := strings.TrimSpace(r.URL.Query().Get("key")); key != "" {
+		return key
+	}
 	if auth := r.Header.Get("Authorization"); auth != "" {
 		if rest, ok := strings.CutPrefix(auth, "Bearer "); ok {
 			return strings.TrimSpace(rest)

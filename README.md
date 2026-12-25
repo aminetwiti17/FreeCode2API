@@ -117,6 +117,9 @@ altr go exec <机器> -- 'chmod +x /root/freecode2api && FREECODE2API_HOST=0.0.0
 | GET | `/v1/models` | 上游模型目录（OpenAI list 格式） |
 | POST | `/v1/chat/completions` | OpenAI 协议（翻译成上游 Anthropic Messages） |
 | POST | `/v1/messages` | Anthropic 协议（原样透传上游，含 `stream:true`） |
+| GET | `/v1beta/models` | Gemini 协议：模型列表（`models/<id>`） |
+| POST | `/v1beta/models/{model}:generateContent` | Gemini 协议：翻译成上游 Anthropic Messages |
+| POST | `/v1beta/models/{model}:streamGenerateContent` | Gemini 协议流式（`?alt=sse`，SSE `data:` 分块） |
 | GET | `/healthz` | 存活与可用账号数 |
 | GET | `/` `/admin` | 内嵌控制台 |
 | GET | `/api/status` | 版本 / 指纹质量 / 账号 / 模型 / 密钥数 |
@@ -134,6 +137,25 @@ altr go exec <机器> -- 'chmod +x /root/freecode2api && FREECODE2API_HOST=0.0.0
 上游模型 ID：`free`（默认，DeepSeek 4.1 Flash 12-14）、`gemini-neon`（Gemini Helium），
 以及账号目录里出现的 `muse-ember` / `gpt-astra` / `ergo`。
 请求体里写 `free` 或 `freecode/free` 均可（前缀会被剥离）。
+
+## Gemini 协议面（/v1beta）
+
+上游只有 **Anthropic Messages** 一种协议（没有 gemini / antigravity 平台账号，
+也没有 `/v1beta` 上游），所以 Gemini 客户端（SDK 默认打
+`/v1beta/models/<model>:generateContent`）由网关翻译成上游协议：
+
+- 请求：`contents`（`role: user|model` → `user|assistant`）、`systemInstruction`、
+  `generationConfig`（`maxOutputTokens` / `temperature` / `topP` / `stopSequences`）、
+  `tools[].functionDeclarations` → Anthropic `tools`、`parts[].inlineData|fileData` → 图片块、
+  `functionCall` / `functionResponse` → `tool_use` / `tool_result`（按名字回填 `tool_use_id`）。
+- 响应：`candidates[].content.parts[]`（`text` / `functionCall`）、`finishReason`
+  （`STOP` / `MAX_TOKENS` / `SAFETY`）、`usageMetadata`（`promptTokenCount` / `candidatesTokenCount`）。
+- 流：`streamGenerateContent` 把上游 Anthropic SSE 转成 Gemini SSE 分块（`?alt=sse`）。
+- 选号：**不按 platform 过滤**（没有 platform=gemini/antigravity 的账号），走同一个号池、
+  同一个出口代理池；错误体是 Gemini 形状（`{"error":{"code","message","status"}}`）。
+- shortcut: `countTokens` / `embedContent` / `batchEmbedContents` 等其它 Gemini 方法未实现（404）；
+  流式 `functionCall` 的 `args` 不完整（`input_json_delta` 需要攒齐才是一个对象），
+  需要完整工具参数时用 `generateContent`。
 
 ## 出口代理池
 
@@ -154,7 +176,8 @@ altr go exec <机器> -- 'chmod +x /root/freecode2api && FREECODE2API_HOST=0.0.0
 
 ## 鉴权约定
 
-- **下游密钥**：`Authorization: Bearer fc-...` 或 `x-api-key`。
+- **下游密钥**：`Authorization: Bearer fc-...`、`x-api-key`，或 Gemini SDK 用的
+  `x-goog-api-key` 头 / `?key=` 查询参数（`/v1beta` 面）。
   尚未签发任何密钥时：本机回环放行，非回环一律 `503 setup_required`；
   签发过密钥后所有来源都校验。
 - **管理接口**：`X-Admin-Password: <口令>`。未设口令时仅回环可用。

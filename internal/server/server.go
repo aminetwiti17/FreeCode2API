@@ -3,6 +3,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"strings"
@@ -87,6 +88,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/models", s.withAuth(s.handleModels))
 	mux.HandleFunc("/v1/messages", s.withAuth(s.handleAnthropicMessages))
 	mux.HandleFunc("/v1/chat/completions", s.withAuth(s.handleChatCompletions))
+	mux.HandleFunc("/v1beta/models", s.withAuth(s.handleGeminiModels))
+	mux.HandleFunc("/v1beta/models/", s.withAuth(s.handleGeminiModel))
 	mux.HandleFunc("/healthz", s.handleHealth)
 
 	// 控制台与管理接口
@@ -211,6 +214,15 @@ func (s *Server) upstreamCall(fn func(acct *store.Account) (*http.Response, erro
 		return nil, nil, lastErr
 	}
 	return nil, nil, errNoAccount
+}
+
+// upstreamHTTPError 把错误还原成 *freecode.HTTPError（非上游错误返回 false）。
+func upstreamHTTPError(err error) (*freecode.HTTPError, bool) {
+	var httpErr *freecode.HTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr, true
+	}
+	return nil, false
 }
 
 // isAccountLevelForbidden 判定 403 是否属于「账号本身不行」（凭据 / 封号 / 策略），

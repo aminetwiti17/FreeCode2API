@@ -800,3 +800,130 @@ func TestAccountLevelForbiddenBlocksAccount(t *testing.T) {
 		t.Fatal("封禁原因未记录")
 	}
 }
+
+func TestGeminiModelsList(t *testing.T) {
+	h := newHarness(t, 1)
+	resp := h.do(t, http.MethodGet, "/v1beta/models", "")
+	if resp.StatusCode != 200 {
+		t.Fatalf("状态码 %d: %s", resp.StatusCode, readBody(t, resp))
+	}
+	body := readBody(t, resp)
+	if !strings.Contains(body, "models/free") || !strings.Contains(body, "generateContent") {
+		t.Fatalf("/v1beta/models 响应不对: %s", body)
+	}
+}
+
+func TestGeminiGenerateContent(t *testing.T) {
+	h := newHarness(t, 1)
+	resp := h.do(t, http.MethodPost, "/v1beta/models/free:generateContent",
+		`{"contents":[{"role":"user","parts":[{"text":"你好"}]}],"generationConfig":{"maxOutputTokens":64}}`)
+	if resp.StatusCode != 200 {
+		t.Fatalf("状态码 %d: %s", resp.StatusCode, readBody(t, resp))
+	}
+	var out map[string]any
+	if err := json.Unmarshal([]byte(readBody(t, resp)), &out); err != nil {
+		t.Fatalf("响应不是 JSON: %v", err)
+	}
+	cand := out["candidates"].([]any)[0].(map[string]any)
+	if cand["finishReason"] != "STOP" {
+		t.Fatalf("finishReason 不对: %v", cand["finishReason"])
+	}
+	parts := cand["content"].(map[string]any)["parts"].([]any)
+	if parts[0].(map[string]any)["text"] != "你好！" {
+		t.Fatalf("正文不对: %v", parts)
+	}
+	if out["modelVersion"] != "free" {
+		t.Fatalf("modelVersion 不对: %v", out["modelVersion"])
+	}
+	usage := out["usageMetadata"].(map[string]any)
+	if usage["promptTokenCount"] != float64(10) || usage["candidatesTokenCount"] != float64(3) {
+		t.Fatalf("usageMetadata 不对: %v", usage)
+	}
+
+	// 上游收到的仍是 Anthropic 协议请求（不是 /v1beta 上游）。
+	h.upstream.mu.Lock()
+	body := h.upstream.lastBody
+	headers := h.upstream.lastHeaders
+	h.upstream.mu.Unlock()
+	if body["model"] != "free" || body["max_tokens"] != float64(64) {
+		t.Fatalf("上游请求体不对: %v", body)
+	}
+	if msgs, _ := body["messages"].([]any); len(msgs) != 1 {
+		t.Fatalf("上游 messages 不对: %v", body["messages"])
+	}
+	if headers.Get("x-freecode-surface") != "desktop" {
+		t.Fatalf("缺少桌面端协议头: %q", headers.Get("x-freecode-surface"))
+	}
+}
+
+func TestGeminiStreamGenerateContent(t *testing.T) {
+	h := newHarness(t, 1)
+	resp := h.do(t, http.MethodPost, "/v1beta/models/free:streamGenerateContent?alt=sse",
+		`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`)
+	if resp.StatusCode != 200 {
+		t.Fatalf("状态码 %d: %s", resp.StatusCode, readBody(t, resp))
+	}
+	if ct := resp.Header.Get("content-type"); !strings.HasPrefix(ct, "text/event-stream") {
+		t.Fatalf("content-type 不对: %q", ct)
+	}
+	body := readBody(t, resp)
+	if !strings.Contains(body, `"text":"Hel"`) || !strings.Contains(body, `"text":"lo"`) {
+		t.Fatalf("流式正文未翻译: %s", body)
+	}
+	if !strings.Contains(body, `"finishReason":"STOP"`) {
+		t.Fatalf("缺少 finishReason: %s", body)
+	}
+	if !strings.Contains(body, `"usageMetadata"`) {
+		t.Fatalf("缺少 usageMetadata: %s", body)
+	}
+}
+
+func TestGeminiAuthViaQueryAndHeader(t *testing.T) {
+	h := newHarness(t, 1)
+	key, err := h.store.CreateKey("gem")
+	if err != nil {
+		t.Fatalf("签发密钥失败: %v", err)
+	}
+	// 无密钥 → 401（Gemini 风格错误体）。
+	unauth := h.do(t, http.MethodPost, "/v1beta/models/free:generateContent",
+		`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`)
+	if unauth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("无密钥应 401，得到 %d", unauth.StatusCode)
+	}
+	if !strings.Contains(readBody(t, unauth), "UNAUTHENTICATED") {
+		t.Fatal("应返回 Gemini 风格错误状态")
+	}
+	// ?key= 放行。
+	ok := h.do(t, http.MethodPost, "/v1beta/models/free:generateContent?key="+key.Key,
+		`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`)
+	if ok.StatusCode != 200 {
+		t.Fatalf("?key= 应放行，得到 %d: %s", ok.StatusCode, readBody(t, ok))
+	}
+	// x-goog-api-key 放行。
+	req, _ := http.NewRequest(http.MethodGet, h.ts.URL+"/v1beta/models", nil)
+	req.Header.Set("x-goog-api-key", key.Key)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("请求失败: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("x-goog-api-key 应放行，得到 %d", resp.StatusCode)
+	}
+}
+
+func TestGeminiUnknownModelAndMethod(t *testing.T) {
+	h := newHarness(t, 1)
+	bad := h.do(t, http.MethodPost, "/v1beta/models/nope:generateContent",
+		`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`)
+	if bad.StatusCode != http.StatusNotFound {
+		t.Fatalf("未知模型应 404，得到 %d", bad.StatusCode)
+	}
+	if !strings.Contains(readBody(t, bad), "NOT_FOUND") {
+		t.Fatal("应返回 NOT_FOUND 错误状态")
+	}
+	badAction := h.do(t, http.MethodPost, "/v1beta/models/free:embedContent", `{}`)
+	if badAction.StatusCode != http.StatusNotFound {
+		t.Fatalf("未知方法应 404，得到 %d", badAction.StatusCode)
+	}
+}
