@@ -75,7 +75,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		} else if serr != nil {
 			entry.Error = serr.Error()
 		}
-		s.logs.Add(entry)
+		s.record(entry)
 		return
 	}
 	{
@@ -87,7 +87,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		w.WriteHeader(resp.StatusCode)
 		_, _ = w.Write(raw)
 		if usage := usageFromAnthropicJSON(raw); usage != nil {
-			s.logs.Add(LogEntry{
+			s.record(LogEntry{
 				Time: started.Unix(), Path: "/v1/messages", Model: requestedModel, Account: acct.ID,
 				Status: resp.StatusCode, DurationMs: time.Since(started).Milliseconds(), Stream: false,
 				PromptTokens: usage["prompt_tokens"], CompletionTokens: usage["completion_tokens"],
@@ -95,7 +95,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 			return
 		}
 	}
-	s.logs.Add(LogEntry{
+	s.record(LogEntry{
 		Time: started.Unix(), Path: "/v1/messages", Model: requestedModel,
 		Account: acct.ID, Status: resp.StatusCode,
 		DurationMs: time.Since(started).Milliseconds(), Stream: stream,
@@ -181,6 +181,10 @@ func writeUpstreamError(w http.ResponseWriter, err error, anthropic bool) {
 	status := http.StatusBadGateway
 	message := err.Error()
 	code := "upstream_error"
+	if errors.Is(err, errBreakerOpen) {
+		status = http.StatusServiceUnavailable
+		code = "upstream_unavailable"
+	}
 	var httpErr *freecode.HTTPError
 	if errors.As(err, &httpErr) {
 		status = httpErr.Status
@@ -218,7 +222,7 @@ func (s *Server) logFailure(path, model string, acct *store.Account, err error, 
 		// 下游客户端自己断开：不是上游故障，不记 error、不刷日志。
 		entry.Status = statusClientClosedRequest
 		entry.Error = ""
-		s.logs.Add(entry)
+		s.record(entry)
 		return
 	}
 	var httpErr *freecode.HTTPError
@@ -228,6 +232,6 @@ func (s *Server) logFailure(path, model string, acct *store.Account, err error, 
 			s.clientOutdated.Store(true)
 		}
 	}
-	s.logs.Add(entry)
+	s.record(entry)
 	logServerError(path + " 请求失败: " + err.Error())
 }

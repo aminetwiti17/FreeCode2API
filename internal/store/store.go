@@ -82,15 +82,26 @@ type stateFile struct {
 }
 
 // Store 是状态文件的读写入口。
+//
+// 写入分两类：
+//   - 关键字段（凭据 / 身份档案 / 密钥 / 出口）——立即落盘；
+//   - 频次高的统计字段（lastUsedAt / lastError）——内存先改，合并后延迟落盘（debounce）。
 type Store struct {
 	path string
 	mu   sync.Mutex
 	data stateFile
+
+	// 延迟写回：dirty 表示内存里有效变但还没落盘。
+	dirty    bool
+	timer    *time.Timer
+	debounce time.Duration
 }
+
+const defaultDebounce = 2 * time.Second
 
 // Open 打开（或初始化）状态文件。
 func Open(path string) (*Store, error) {
-	s := &Store{path: path, data: stateFile{Version: 1}}
+	s := &Store{path: path, data: stateFile{Version: 1}, debounce: defaultDebounce}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -291,6 +302,54 @@ func (s *Store) ClearProfile(id string) error {
 		return s.saveLocked()
 	}
 	return errors.New("账号不存在")
+}
+
+// --- 延迟写回 ---
+
+// UpdateAccountDebounced 只改内存，最多 debounce 后才落盘（lastUsedAt / lastError 这类高频统计）。
+//
+// 高频请求下每一次更新都全量重写状态文件是没必要的写放大；关键字段走 UpdateAccount 立即盘。
+func (s *Store) UpdateAccountDebounced(id string, fn func(a *Account) bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, a := range s.data.Accounts {
+		if a.ID != id {
+			continue
+		}
+		if !fn(a) {
+			return
+		}
+		s.markDirtyLocked()
+		return
+	}
+}
+
+// markDirtyLocked 标记脏页并安排一次合并落盘（调用方持锁）。
+func (s *Store) markDirtyLocked() {
+	s.dirty = true
+	if s.timer != nil {
+		return
+	}
+	d := s.debounce
+	if d <= 0 {
+		d = defaultDebounce
+	}
+	s.timer = time.AfterFunc(d, func() { _ = s.Flush() })
+}
+
+// Flush 立即把脏页落盘（关闭前 / 定时器到期时调用）。
+func (s *Store) Flush() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.dirty {
+		return nil
+	}
+	s.dirty = false
+	if s.timer != nil {
+		s.timer.Stop()
+		s.timer = nil
+	}
+	return s.saveLocked()
 }
 
 // --- 下游密钥 ---

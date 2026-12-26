@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -181,6 +182,7 @@ func newHarness(t *testing.T, accounts int) *harness {
 	srv := New(Config{Store: st, Client: client, Version: "test"})
 	gwTS := httptest.NewServer(srv.Handler())
 	t.Cleanup(gwTS.Close)
+	t.Cleanup(srv.Close)
 	return &harness{upstream: up, ts: gwTS, srv: srv, store: st}
 }
 
@@ -1096,6 +1098,7 @@ func TestDeadExitRetiredAcrossRestart(t *testing.T) {
 
 	// 重建 Server（等价于重启进程）：健康台账是空的，但死出口名单从状态文件恢复。
 	restarted := New(Config{Store: h.store, Client: h.srv.Client, Version: "test"})
+	t.Cleanup(restarted.Close)
 	if got := restarted.proxies.pickExit(); got != proxyB {
 		t.Fatalf("重启后 pickExit = %q，期望 %q", got, proxyB)
 	}
@@ -1147,7 +1150,8 @@ func TestDeadExitRebindsAccountOnStartup(t *testing.T) {
 	resp.Body.Close()
 
 	// 模拟重启：重建 Server（状态文件里留着死出口记录与旧绑定）。
-	New(Config{Store: h.store, Client: h.srv.Client, Version: "test"})
+	restarted := New(Config{Store: h.store, Client: h.srv.Client, Version: "test"})
+	t.Cleanup(restarted.Close)
 	got, _ := h.store.Account(acct.ID)
 	if got.Proxy != proxyB {
 		t.Fatalf("重启后账号应已换到 %q，实际 %q", proxyB, got.Proxy)
@@ -1270,5 +1274,35 @@ func TestConversationAffinitySticky(t *testing.T) {
 	logs = h.srv.logs.Recent(1)
 	if logs[0].Account == acctID {
 		t.Fatalf("停用的账号不应被选中: %+v", logs)
+	}
+}
+
+// 未知上游错误码进台账、指标有计数、请求日志落 JSONL 文件。
+func TestUnknownCodeLedgerMetricsAndLogSink(t *testing.T) {
+	h := newHarness(t, 1)
+	h.upstream.forbidCode = "mystery_code"
+	resp := h.do(t, http.MethodPost, "/v1/chat/completions",
+		`{"model":"free","messages":[{"role":"user","content":"hi"}]}`)
+	resp.Body.Close()
+
+	codes := h.srv.ledger.list()
+	if len(codes) != 1 || codes[0].Code != "mystery_code" || codes[0].Count != 1 {
+		t.Fatalf("未知错误码应进台账: %+v", codes)
+	}
+
+	mresp := h.do(t, http.MethodGet, "/metrics", "")
+	defer mresp.Body.Close()
+	body := readBody(t, mresp)
+	if mresp.StatusCode != 200 || !strings.Contains(body, "freecode2api_requests_total") ||
+		!strings.Contains(body, `code="mystery_code"`) {
+		t.Fatalf("/metrics 内容不符合预期: %s", body)
+	}
+
+	raw, err := os.ReadFile(filepath.Join(filepath.Dir(h.store.Path()), "requests.jsonl"))
+	if err != nil {
+		t.Fatalf("请求日志未落盘: %v", err)
+	}
+	if !strings.Contains(string(raw), `"path":"/v1/chat/completions"`) {
+		t.Fatalf("JSONL 内容不符合预期: %s", raw)
 	}
 }

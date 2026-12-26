@@ -6,6 +6,8 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,6 +27,11 @@ type Server struct {
 
 	startAt time.Time
 	logs    *logRing
+	metrics *metrics
+	ledger  *errorLedger
+	sink    *logSink
+	limiter *accountLimiter
+	breaker *circuitBreaker
 
 	// proxies 是出口代理池运行时（账号级出口绑定 / 健康台账 / 预检）。
 	proxies *proxyManager
@@ -59,6 +66,11 @@ func New(cfg Config) *Server {
 		Version:  cfg.Version,
 		startAt:  time.Now(),
 		logs:     newLogRing(300),
+		metrics:  newMetrics(),
+		ledger:   newErrorLedger(),
+		sink:     openLogSink(strings.TrimSpace(os.Getenv("FREECODE2API_LOG_FILE")), cfg.Store.Path()),
+		limiter:  newAccountLimiter(envIntOr("FREECODE2API_ACCOUNT_CONCURRENCY", 3), envFloatOr("FREECODE2API_ACCOUNT_RPM", 0)),
+		breaker:  newCircuitBreaker(),
 		flows:    map[string]*deviceFlow{},
 		proxies:  newProxyManager(),
 		affinity: newAffinityTable(),
@@ -154,7 +166,16 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/proxies/assign", s.withAdminAuth(s.handleProxyAssign))
 	mux.HandleFunc("/api/proxies/check", s.withAdminAuth(s.handleProxyCheck))
 	mux.HandleFunc("/api/logs", s.withAdminAuth(s.handleLogs))
+	mux.HandleFunc("/metrics", s.withAdminAuth(s.handleMetrics))
 	return mux
+}
+
+// Close 释放后台资源（日志文件句柄等）。
+func (s *Server) Close() {
+	if s.sink != nil {
+		s.sink.Close()
+	}
+	_ = s.Store.Flush()
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -185,13 +206,18 @@ const maxAccountAttempts = 4
 //
 // conv 非 nil 时做会话亲和：优先用会话绑定的账号，成功后记住绑定，换号则解除。
 func (s *Server) upstreamCall(conv *conversation, fn func(acct *store.Account) (*http.Response, error)) (*http.Response, *store.Account, error) {
+	if !s.breaker.allow() {
+		return nil, nil, errBreakerOpen
+	}
 	excluded := map[string]bool{}
 	var lastErr error
 	preferred := ""
 	if conv != nil {
 		preferred = conv.AccountID
 	}
-	skip := func(a *store.Account) bool { return s.proxies.cooling(a.Proxy) }
+	skip := func(a *store.Account) bool {
+		return s.proxies.cooling(a.Proxy) || !s.limiter.available(a.ID)
+	}
 	for attempt := 0; attempt < maxAccountAttempts; attempt++ {
 		var acct *store.Account
 		if preferred != "" {
@@ -204,21 +230,30 @@ func (s *Server) upstreamCall(conv *conversation, fn func(acct *store.Account) (
 		if acct == nil {
 			break
 		}
+		release, ok := s.limiter.acquire(acct.ID)
+		if !ok {
+			excluded[acct.ID] = true
+			continue
+		}
 		resp, err := fn(acct)
 		if err == nil {
+			s.breaker.record(true)
 			s.proxies.report(acct.Proxy, nil)
 			s.Pool.OK(acct.ID)
 			if conv != nil {
 				conv.AccountID = acct.ID
 				s.affinity.put(conv.Key, acct.ID, conv.ID, conv.CreatedAt)
 			}
-			_ = s.Store.UpdateAccount(acct.ID, func(a *store.Account) bool {
+			s.Store.UpdateAccountDebounced(acct.ID, func(a *store.Account) bool {
 				a.LastUsedAt = time.Now().Unix()
 				a.LastError = ""
 				return true
 			})
+			// 并发位持有到响应体关闭（流式请求可能跑很久）。
+			resp.Body = &releaseBody{ReadCloser: resp.Body, release: release}
 			return resp, acct, nil
 		}
+		release()
 		lastErr = err
 		excluded[acct.ID] = true
 		if conv != nil {
@@ -229,9 +264,14 @@ func (s *Server) upstreamCall(conv *conversation, fn func(acct *store.Account) (
 		httpErr, ok := err.(*freecode.HTTPError)
 		if !ok {
 			// 传输层失败（多为出口问题）：记到出口账上并换号换出口。
+			s.breaker.record(false)
 			s.proxies.report(acct.Proxy, err)
 			s.Pool.Note(acct.ID, err.Error())
 			continue
+		}
+		s.noteUpstreamError(acct.ID, httpErr)
+		if httpErr.Status >= 500 {
+			s.breaker.record(false)
 		}
 		// 拿到上游响应说明出口是通的。
 		s.proxies.report(acct.Proxy, nil)
@@ -239,7 +279,7 @@ func (s *Server) upstreamCall(conv *conversation, fn func(acct *store.Account) (
 		case httpErr.Status == http.StatusUnauthorized || isAccountLevelForbidden(httpErr):
 			// 凭据失效 / 账号自身被策略拒绝：标为封禁，后续不再选用。
 			s.Pool.Block(acct.ID, httpErr.Error())
-			_ = s.Store.UpdateAccount(acct.ID, func(a *store.Account) bool {
+			s.Store.UpdateAccountDebounced(acct.ID, func(a *store.Account) bool {
 				if a.Blocked && a.BlockReason == httpErr.Error() {
 					return false
 				}
@@ -261,7 +301,7 @@ func (s *Server) upstreamCall(conv *conversation, fn func(acct *store.Account) (
 				}
 			}
 			s.Pool.Note(acct.ID, httpErr.Error())
-			_ = s.Store.UpdateAccount(acct.ID, func(a *store.Account) bool {
+			s.Store.UpdateAccountDebounced(acct.ID, func(a *store.Account) bool {
 				if a.LastError == httpErr.Error() {
 					return false
 				}
@@ -274,8 +314,9 @@ func (s *Server) upstreamCall(conv *conversation, fn func(acct *store.Account) (
 				cooldown = 45 * time.Second
 			}
 			s.Pool.Cooldown(acct.ID, cooldown, httpErr.Error())
+			s.limiter.drain(acct.ID, cooldown)
 			s.Pool.Note(acct.ID, httpErr.Error())
-			_ = s.Store.UpdateAccount(acct.ID, func(a *store.Account) bool {
+			s.Store.UpdateAccountDebounced(acct.ID, func(a *store.Account) bool {
 				if a.LastError == httpErr.Error() {
 					return false
 				}

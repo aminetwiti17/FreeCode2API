@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"freecode2api/internal/freecode"
@@ -182,9 +183,9 @@ func TestProfileUniquenessAndMigration(t *testing.T) {
 		t.Fatalf("设置身份档案失败: %v", err)
 	}
 	for _, dup := range []*freecode.Profile{
-		{Epoch: 1, DeviceSalt: "salt2", InstallID: "h1_bbbb", ExitKey: "1.2.3.4:1080"},   // 出口冲突
-		{Epoch: 1, DeviceSalt: "salt3", InstallID: "h1_aaaa", ExitKey: "5.6.7.8:1080"},   // 安装号冲突
-		{Epoch: 1, DeviceSalt: "salt1", InstallID: "h1_cccc", ExitKey: "5.6.7.8:1080"},   // 设备盐冲突
+		{Epoch: 1, DeviceSalt: "salt2", InstallID: "h1_bbbb", ExitKey: "1.2.3.4:1080"}, // 出口冲突
+		{Epoch: 1, DeviceSalt: "salt3", InstallID: "h1_aaaa", ExitKey: "5.6.7.8:1080"}, // 安装号冲突
+		{Epoch: 1, DeviceSalt: "salt1", InstallID: "h1_cccc", ExitKey: "5.6.7.8:1080"}, // 设备盐冲突
 		{Epoch: 1, DeviceSalt: "salt4", InstallID: "h1_dddd", ExitKey: "5.6.7.8:1080", Fingerprint: ""},
 	} {
 		if err := st.SetProfile(a2.ID, dup); err == nil && dup.DeviceSalt != "salt4" {
@@ -214,5 +215,27 @@ func TestProfileUniquenessAndMigration(t *testing.T) {
 	old, _ := ls.Account("acc_old")
 	if old.Profile == nil || old.Profile.DeviceSalt != "legacysalt" || old.Profile.InstallID == "" || old.DeviceSalt != "" {
 		t.Fatalf("旧 DeviceSalt 未迁移: %+v", old)
+	}
+}
+
+// 高频统计字段走延迟写回：内存立刻生效，落盘合并（Flush 后一致）。
+func TestDebouncedUpdateFlushes(t *testing.T) {
+	st := newTestStore(t)
+	a, _, _ := st.AddAccount(Account{Name: "a", RefreshToken: "rt-d"})
+	st.UpdateAccountDebounced(a.ID, func(acc *Account) bool { acc.LastUsedAt = 12345; return true })
+	if got, _ := st.Account(a.ID); got.LastUsedAt != 12345 {
+		t.Fatalf("内存未更新: %+v", got)
+	}
+	// 还没落盘（debounce 内）
+	raw, _ := os.ReadFile(st.Path())
+	if strings.Contains(string(raw), "12345") {
+		t.Fatal("debounce 内不应立即落盘")
+	}
+	if err := st.Flush(); err != nil {
+		t.Fatalf("Flush 失败: %v", err)
+	}
+	raw, _ = os.ReadFile(st.Path())
+	if !strings.Contains(string(raw), "12345") {
+		t.Fatal("Flush 后应落盘")
 	}
 }

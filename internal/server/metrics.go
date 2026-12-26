@@ -1,0 +1,185 @@
+package server
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// latencyBuckets 是延迟直方图的桶上界（秒）。
+var latencyBuckets = []float64{0.1, 0.25, 0.5, 1, 2, 5, 10, 30, 60, 120}
+
+// metrics 是进程内指标，喂 /metrics（Prometheus 文本格式，零依赖）。
+type metrics struct {
+	mu       sync.Mutex
+	requests map[string]int64 // "path|status" → 次数
+	codes    map[string]int64 // 上游错误码 → 次数
+	tokensIn map[string]int64 // 模型 → prompt tokens
+	tokOut   map[string]int64 // 模型 → completion tokens
+	byAcct   map[string]int64 // 账号 → 上游调用次数
+	lat      map[string][]int64
+}
+
+func newMetrics() *metrics {
+	return &metrics{
+		requests: map[string]int64{},
+		codes:    map[string]int64{},
+		tokensIn: map[string]int64{},
+		tokOut:   map[string]int64{},
+		byAcct:   map[string]int64{},
+		lat:      map[string][]int64{},
+	}
+}
+
+// observe 记一条请求日志（logs.Add 与 JSONL sink 都从这里分发）。
+func (m *metrics) observe(e LogEntry) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	status := e.Status
+	m.requests[fmt.Sprintf("%s|%d", e.Path, status)]++
+	if e.Account != "" {
+		m.byAcct[e.Account]++
+	}
+	if e.Model != "" {
+		m.tokensIn[e.Model] += int64(e.PromptTokens)
+		m.tokOut[e.Model] += int64(e.CompletionTokens)
+	}
+	buckets := m.lat[e.Path]
+	if buckets == nil {
+		buckets = make([]int64, len(latencyBuckets))
+		m.lat[e.Path] = buckets
+	}
+	secs := float64(e.DurationMs) / 1000
+	for i, bound := range latencyBuckets {
+		if secs <= bound {
+			buckets[i]++
+		}
+	}
+}
+
+func (m *metrics) noteCode(code string) {
+	if code == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.codes[code]++
+}
+
+// render 输出 Prometheus 文本格式。
+func (m *metrics) render() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var b strings.Builder
+	write := func(name, kind, help string) {
+		fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s %s\n", name, help, name, kind)
+	}
+	write("freecode2api_requests_total", "counter", "请求数（按路径与状态码）")
+	for _, k := range sortedKeys(m.requests) {
+		path, status, _ := strings.Cut(k, "|")
+		fmt.Fprintf(&b, "freecode2api_requests_total{path=%q,status=%q} %d\n", path, status, m.requests[k])
+	}
+	write("freecode2api_upstream_error_codes_total", "counter", "上游错误码计数")
+	for _, k := range sortedKeys(m.codes) {
+		fmt.Fprintf(&b, "freecode2api_upstream_error_codes_total{code=%q} %d\n", k, m.codes[k])
+	}
+	write("freecode2api_tokens_total", "counter", "token 用量（按模型与方向）")
+	for _, k := range sortedKeys(m.tokensIn) {
+		fmt.Fprintf(&b, "freecode2api_tokens_total{model=%q,direction=%q} %d\n", k, "prompt", m.tokensIn[k])
+	}
+	for _, k := range sortedKeys(m.tokOut) {
+		fmt.Fprintf(&b, "freecode2api_tokens_total{model=%q,direction=%q} %d\n", k, "completion", m.tokOut[k])
+	}
+	write("freecode2api_account_requests_total", "counter", "账号被选用次数")
+	for _, k := range sortedKeys(m.byAcct) {
+		fmt.Fprintf(&b, "freecode2api_account_requests_total{account=%q} %d\n", k, m.byAcct[k])
+	}
+	write("freecode2api_request_duration_seconds", "histogram", "请求耗时")
+	for _, path := range sortedKeys2(m.lat) {
+		buckets := m.lat[path]
+		for i, bound := range latencyBuckets {
+			fmt.Fprintf(&b, "freecode2api_request_duration_seconds_bucket{path=%q,le=%q} %d\n", path, trimFloat(bound), buckets[i])
+		}
+	}
+	return b.String()
+}
+
+func trimFloat(v float64) string {
+	s := fmt.Sprintf("%g", v)
+	return s
+}
+
+func sortedKeys(m map[string]int64) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func sortedKeys2(m map[string][]int64) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ledgerEntry 是一条未知上游错误码的现场。
+type ledgerEntry struct {
+	Code     string `json:"code"`
+	Status   int    `json:"status"`
+	Message  string `json:"message,omitempty"`
+	Path     string `json:"path,omitempty"`
+	Account  string `json:"account,omitempty"`
+	Count    int64  `json:"count"`
+	LastSeen int64  `json:"lastSeen"`
+}
+
+// errorLedger 记录没被任何策略识别的上游错误码。
+//
+// 上游改协议/加新拒绝理由时，我们不必猜：没归类过的 code 自动进这张表，
+// 控制台与 /api/status 直接能看到（否则只能靠翻进程日志）。
+type errorLedger struct {
+	mu      sync.Mutex
+	entries map[string]*ledgerEntry
+}
+
+func newErrorLedger() *errorLedger {
+	return &errorLedger{entries: map[string]*ledgerEntry{}}
+}
+
+func (l *errorLedger) note(code string, status int, message, path, account string) {
+	if code == "" {
+		code = fmt.Sprintf("http_%d", status)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	e := l.entries[code]
+	if e == nil {
+		e = &ledgerEntry{Code: code}
+		l.entries[code] = e
+	}
+	e.Status = status
+	e.Message = message
+	e.Path = path
+	e.Account = account
+	e.Count++
+	e.LastSeen = time.Now().Unix()
+}
+
+// list 返回按次数降序的未知错误码。
+func (l *errorLedger) list() []ledgerEntry {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([]ledgerEntry, 0, len(l.entries))
+	for _, e := range l.entries {
+		out = append(out, *e)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Count > out[j].Count })
+	return out
+}

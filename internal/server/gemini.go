@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -128,7 +129,7 @@ func (s *Server) handleGeminiModel(w http.ResponseWriter, r *http.Request) {
 		} else if serr != nil {
 			entry.Error = serr.Error()
 		}
-		s.logs.Add(entry)
+		s.record(entry)
 		return
 	}
 
@@ -145,7 +146,7 @@ func (s *Server) handleGeminiModel(w http.ResponseWriter, r *http.Request) {
 	out := gateway.MessagesToGemini(anthropic, requestedModel)
 	writeJSON(w, http.StatusOK, out)
 	usage, _ := out["usageMetadata"].(map[string]any)
-	s.logs.Add(LogEntry{
+	s.record(LogEntry{
 		Time: started.Unix(), Path: "/v1beta:generateContent", Model: requestedModel, Account: acct.ID,
 		Status: http.StatusOK, DurationMs: time.Since(started).Milliseconds(),
 		PromptTokens:     intField(usage, "promptTokenCount"),
@@ -185,6 +186,9 @@ func geminiStatus(status int) string {
 func writeGeminiUpstreamError(w http.ResponseWriter, err error) {
 	status := http.StatusBadGateway
 	message := err.Error()
+	if errors.Is(err, errBreakerOpen) {
+		status = http.StatusServiceUnavailable
+	}
 	if httpErr, ok := upstreamHTTPError(err); ok {
 		status = httpErr.Status
 		if httpErr.Message != "" {

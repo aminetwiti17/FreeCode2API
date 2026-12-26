@@ -93,7 +93,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		} else if serr != nil {
 			entry.Error = serr.Error()
 		}
-		s.logs.Add(entry)
+		s.record(entry)
 		return
 	}
 
@@ -111,7 +111,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	out := gateway.MessagesToChat(anthropic, requestedModel)
 	writeJSON(w, http.StatusOK, out)
 	usage, _ := out["usage"].(map[string]any)
-	s.logs.Add(LogEntry{
+	s.record(LogEntry{
 		Time: started.Unix(), Path: "/v1/chat/completions", Model: requestedModel, Account: acct.ID,
 		Status: http.StatusOK, DurationMs: time.Since(started).Milliseconds(),
 		PromptTokens:     intField(usage, "prompt_tokens"),
