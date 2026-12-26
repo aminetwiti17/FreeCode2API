@@ -213,3 +213,44 @@ func envFloatOr(key string, fallback float64) float64 {
 	}
 	return fallback
 }
+
+// keyLimiter 是按下游密钥限速（每分钟请求数，取自 APIKey.RPM；0 = 不限）。
+type keyLimiter struct {
+	mu      sync.Mutex
+	buckets map[string]*keyBucket
+}
+
+type keyBucket struct {
+	tokens float64
+	last   time.Time
+	rpm    float64
+}
+
+func newKeyLimiter() *keyLimiter { return &keyLimiter{buckets: map[string]*keyBucket{}} }
+
+// allow 返回该密钥现在是否还有预算（消耗 1 个）。
+func (l *keyLimiter) allow(keyID string, rpm float64) bool {
+	if rpm <= 0 || keyID == "" {
+		return true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	b := l.buckets[keyID]
+	now := time.Now()
+	if b == nil || b.rpm != rpm {
+		b = &keyBucket{tokens: rpm, last: now, rpm: rpm}
+		l.buckets[keyID] = b
+	}
+	if elapsed := now.Sub(b.last).Seconds(); elapsed > 0 {
+		b.tokens += elapsed * (rpm / 60)
+		if b.tokens > rpm {
+			b.tokens = rpm
+		}
+		b.last = now
+	}
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}

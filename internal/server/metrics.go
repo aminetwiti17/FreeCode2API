@@ -31,6 +31,7 @@ type metrics struct {
 	byModel       map[string]*usageStat
 	acctDetail    map[string]*usageStat
 	byPath        map[string]*usageStat
+	byKey         map[string]*usageStat
 	hourly        [24]*hourBucket
 }
 
@@ -58,6 +59,7 @@ func newMetrics() *metrics {
 		byModel:    map[string]*usageStat{},
 		acctDetail: map[string]*usageStat{},
 		byPath:     map[string]*usageStat{},
+		byKey:      map[string]*usageStat{},
 		requests:   map[string]int64{},
 		codes:      map[string]int64{},
 		tokensIn:   map[string]int64{},
@@ -111,6 +113,7 @@ func (m *metrics) observe(e LogEntry) {
 	bump(m.byModel, e.Model)
 	bump(m.acctDetail, e.Account)
 	bump(m.byPath, e.Path)
+	bump(m.byKey, e.KeyID)
 	m.totalReq++
 	if status >= 400 {
 		m.totalErr++

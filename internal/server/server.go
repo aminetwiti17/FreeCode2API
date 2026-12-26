@@ -33,6 +33,7 @@ type Server struct {
 	limiter  *accountLimiter
 	breaker  *circuitBreaker
 	sessions *sessionStore
+	keyLim   *keyLimiter
 	draining atomic.Bool
 
 	// proxies 是出口代理池运行时（账号级出口绑定 / 健康台账 / 预检）。
@@ -74,6 +75,7 @@ func New(cfg Config) *Server {
 		limiter:  newAccountLimiter(envIntOr("FREECODE2API_ACCOUNT_CONCURRENCY", 3), envFloatOr("FREECODE2API_ACCOUNT_RPM", 0)),
 		breaker:  newCircuitBreaker(),
 		sessions: newSessionStore(),
+		keyLim:   newKeyLimiter(),
 		flows:    map[string]*deviceFlow{},
 		proxies:  newProxyManager(),
 		affinity: newAffinityTable(),

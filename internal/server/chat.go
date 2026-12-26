@@ -63,7 +63,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return s.Client.OpenMessages(r.Context(), a.Credential(), normalized, freecode.Conversation{ID: conv.ID, CreatedAt: conv.CreatedAt})
 	})
 	if err != nil {
-		s.logFailure("/v1/chat/completions", requestedModel, acct, err, started, stream)
+		s.logFailure(r, "/v1/chat/completions", requestedModel, acct, err, started, stream)
 		writeUpstreamError(w, err, false)
 		return
 	}
@@ -84,7 +84,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		sw, serr := gateway.StreamChatFromMessages(w, flush, resp.Body, requestedModel, includeUsage)
 		in, out := sw.Usage()
 		entry := LogEntry{
-			Time: started.Unix(), Path: "/v1/chat/completions", Model: requestedModel, Account: acct.ID,
+			Time: started.Unix(), Path: "/v1/chat/completions", Model: requestedModel, KeyID: apiKeyID(r), Account: acct.ID,
 			Status: http.StatusOK, DurationMs: time.Since(started).Milliseconds(), Stream: true,
 			PromptTokens: in, CompletionTokens: out,
 		}
@@ -112,7 +112,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 	usage, _ := out["usage"].(map[string]any)
 	s.record(LogEntry{
-		Time: started.Unix(), Path: "/v1/chat/completions", Model: requestedModel, Account: acct.ID,
+		Time: started.Unix(), Path: "/v1/chat/completions", Model: requestedModel, KeyID: apiKeyID(r), Account: acct.ID,
 		Status: http.StatusOK, DurationMs: time.Since(started).Milliseconds(),
 		PromptTokens:     intField(usage, "prompt_tokens"),
 		CompletionTokens: intField(usage, "completion_tokens"),

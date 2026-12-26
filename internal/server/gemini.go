@@ -98,7 +98,7 @@ func (s *Server) handleGeminiModel(w http.ResponseWriter, r *http.Request) {
 		return s.Client.OpenMessages(r.Context(), a.Credential(), normalized, freecode.Conversation{ID: conv.ID, CreatedAt: conv.CreatedAt})
 	})
 	if err != nil {
-		s.logFailure("/v1beta/models", requestedModel, acct, err, started, stream)
+		s.logFailure(r, "/v1beta/models", requestedModel, acct, err, started, stream)
 		writeGeminiUpstreamError(w, err)
 		return
 	}
@@ -119,7 +119,7 @@ func (s *Server) handleGeminiModel(w http.ResponseWriter, r *http.Request) {
 		sw, serr := gateway.StreamGeminiFromMessages(w, flush, resp.Body, requestedModel)
 		in, out := sw.Usage()
 		entry := LogEntry{
-			Time: started.Unix(), Path: "/v1beta:streamGenerateContent", Model: requestedModel,
+			Time: started.Unix(), Path: "/v1beta:streamGenerateContent", Model: requestedModel, KeyID: apiKeyID(r),
 			Account: acct.ID, Status: http.StatusOK,
 			DurationMs: time.Since(started).Milliseconds(), Stream: true,
 			PromptTokens: in, CompletionTokens: out,
@@ -147,7 +147,7 @@ func (s *Server) handleGeminiModel(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 	usage, _ := out["usageMetadata"].(map[string]any)
 	s.record(LogEntry{
-		Time: started.Unix(), Path: "/v1beta:generateContent", Model: requestedModel, Account: acct.ID,
+		Time: started.Unix(), Path: "/v1beta:generateContent", Model: requestedModel, KeyID: apiKeyID(r), Account: acct.ID,
 		Status: http.StatusOK, DurationMs: time.Since(started).Milliseconds(),
 		PromptTokens:     intField(usage, "promptTokenCount"),
 		CompletionTokens: intField(usage, "candidatesTokenCount"),

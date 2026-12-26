@@ -13,6 +13,7 @@ type LogEntry struct {
 	PromptTokens     int    `json:"promptTokens"`
 	CompletionTokens int    `json:"completionTokens"`
 	Stream           bool   `json:"stream"`
+	KeyID            string `json:"keyId,omitempty"`
 	Error            string `json:"error,omitempty"`
 }
 

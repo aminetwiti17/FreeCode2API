@@ -64,6 +64,9 @@ type APIKey struct {
 	Hash      string `json:"hash,omitempty"`   // sha256(明文)
 	Prefix    string `json:"prefix,omitempty"` // 前 11 位，展示用
 	CreatedAt int64  `json:"createdAt"`
+
+	// RPM 是这把密钥的每分钟请求上限（0 = 不限）。
+	RPM float64 `json:"rpm,omitempty"`
 }
 
 // ModelsCache 是上游模型目录缓存（按账号归属）。
@@ -488,6 +491,19 @@ func (s *Store) MatchKey(key string) (APIKey, bool) {
 		}
 	}
 	return APIKey{}, false
+}
+
+// SetKeyRPM 设置密钥的每分钟请求上限（0 = 不限）。
+func (s *Store) SetKeyRPM(id string, rpm float64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, k := range s.data.Keys {
+		if k.ID == id {
+			k.RPM = rpm
+			return s.saveLocked()
+		}
+	}
+	return errors.New("密钥不存在")
 }
 
 // --- 设置 ---

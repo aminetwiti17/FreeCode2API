@@ -339,7 +339,9 @@ type GeminiStreamWriter struct {
 // StreamGeminiFromMessages 消费 Anthropic SSE 并写出 Gemini SSE 事件。
 // 返回的 writer 里有本次流的 usage（Usage）。
 func StreamGeminiFromMessages(w io.Writer, flush func(), r io.Reader, model string) (*GeminiStreamWriter, error) {
-	sw := &GeminiStreamWriter{W: w, Flush: flush, Model: model, toolIdx: map[int]int{}, toolName: map[int]string{}, toolArgs: map[int]*strings.Builder{}}
+	kw := NewKeepaliveWriter(w, flush)
+	defer kw.Close()
+	sw := &GeminiStreamWriter{W: kw, Flush: kw.Flush, Model: model, toolIdx: map[int]int{}, toolName: map[int]string{}, toolArgs: map[int]*strings.Builder{}}
 	reader := bufio.NewReaderSize(r, 64*1024)
 	sse := newSSEReader(func() (string, error) { return reader.ReadString('\n') })
 	for {

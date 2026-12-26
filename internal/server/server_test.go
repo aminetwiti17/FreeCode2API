@@ -1426,3 +1426,49 @@ func TestStatsEndpoint(t *testing.T) {
 		t.Fatalf("24h 分桶不对: %+v", out.Hourly)
 	}
 }
+
+// 密钥级用量归属 + 每密钥每分钟配额。
+func TestKeyUsageAndRPM(t *testing.T) {
+	h := newHarness(t, 1)
+	k, err := h.store.CreateKey("k1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.SetKeyRPM(k.ID, 2); err != nil {
+		t.Fatal(err)
+	}
+	do := func() int {
+		req, _ := http.NewRequest(http.MethodPost, h.ts.URL+"/v1/chat/completions",
+			strings.NewReader(`{"model":"free","messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Authorization", "Bearer "+k.Key)
+		req.Header.Set("content-type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("请求失败: %v", err)
+		}
+		defer resp.Body.Close()
+		io.Copy(io.Discard, resp.Body)
+		return resp.StatusCode
+	}
+	if got := do(); got != 200 {
+		t.Fatalf("第一次应 200，得到 %d", got)
+	}
+	// 用量记到这把密钥上
+	resp := h.do(t, http.MethodGet, "/api/stats", "")
+	var stats struct {
+		ByKey []struct {
+			Key      string `json:"key"`
+			Requests int64  `json:"requests"`
+		} `json:"byKey"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&stats)
+	resp.Body.Close()
+	if len(stats.ByKey) != 1 || stats.ByKey[0].Key != k.ID || stats.ByKey[0].Requests != 1 {
+		t.Fatalf("密钥用量归属不对: %+v", stats.ByKey)
+	}
+	// 每分钟 2 次的配额：第 3 次应 429
+	do()
+	if got := do(); got != http.StatusTooManyRequests {
+		t.Fatalf("超出 RPM 配额应 429，得到 %d", got)
+	}
+}

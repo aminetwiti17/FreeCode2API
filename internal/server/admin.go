@@ -460,19 +460,27 @@ func (s *Server) handleKeys(w http.ResponseWriter, r *http.Request) {
 		views := make([]map[string]any, 0)
 		for _, k := range s.Store.Keys() {
 			views = append(views, map[string]any{
-				"id": k.ID, "name": k.Name, "prefix": k.Prefix, "createdAt": k.CreatedAt,
+				"id": k.ID, "name": k.Name, "prefix": k.Prefix, "createdAt": k.CreatedAt, "rpm": k.RPM,
 			})
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"keys": views})
 	case http.MethodPost:
 		var body struct {
-			Name string `json:"name"`
+			Name string  `json:"name"`
+			RPM  float64 `json:"rpm"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		key, err := s.Store.CreateKey(strings.TrimSpace(body.Name))
 		if err != nil {
 			writeOpenAIErr(w, http.StatusInternalServerError, err.Error(), "internal_error")
 			return
+		}
+		if body.RPM > 0 {
+			if err := s.Store.SetKeyRPM(key.ID, body.RPM); err != nil {
+				writeOpenAIErr(w, http.StatusInternalServerError, err.Error(), "internal_error")
+				return
+			}
+			key.RPM = body.RPM
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"key": key})
 	default:

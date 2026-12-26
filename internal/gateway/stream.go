@@ -42,7 +42,10 @@ func NewChatStreamWriter(w io.Writer, flush func(), model string, includeUsage b
 // StreamChatFromMessages 消费 Anthropic SSE 并写出 OpenAI 流；结束后写 [DONE]。
 // 返回的 writer 里有本次流的 usage（Usage）。
 func StreamChatFromMessages(w io.Writer, flush func(), r io.Reader, model string, includeUsage bool) (*ChatStreamWriter, error) {
-	sw := NewChatStreamWriter(w, flush, model, includeUsage)
+	// 空闲保活：长流（思考/工具停顿）期间不补行的话中间代理会判空闲断连。
+	kw := NewKeepaliveWriter(w, flush)
+	defer kw.Close()
+	sw := NewChatStreamWriter(kw, kw.Flush, model, includeUsage)
 	reader := bufio.NewReaderSize(r, 64*1024)
 	sse := newSSEReader(func() (string, error) { return reader.ReadString('\n') })
 	for {

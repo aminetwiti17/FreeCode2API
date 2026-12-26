@@ -56,7 +56,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		return s.Client.OpenMessages(r.Context(), a.Credential(), normalized, freecode.Conversation{ID: conv.ID, CreatedAt: conv.CreatedAt})
 	})
 	if err != nil {
-		s.logFailure("/v1/messages", requestedModel, acct, err, started, stream)
+		s.logFailure(r, "/v1/messages", requestedModel, acct, err, started, stream)
 		writeUpstreamError(w, err, true)
 		return
 	}
@@ -66,7 +66,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	if stream {
 		in, out, serr := copyStream(w, resp.Body)
 		entry := LogEntry{
-			Time: started.Unix(), Path: "/v1/messages", Model: requestedModel,
+			Time: started.Unix(), Path: "/v1/messages", Model: requestedModel, KeyID: apiKeyID(r),
 			Account: acct.ID, Status: resp.StatusCode,
 			DurationMs: time.Since(started).Milliseconds(), Stream: true,
 			PromptTokens: in, CompletionTokens: out,
@@ -89,7 +89,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		_, _ = w.Write(raw)
 		if usage := usageFromAnthropicJSON(raw); usage != nil {
 			s.record(LogEntry{
-				Time: started.Unix(), Path: "/v1/messages", Model: requestedModel, Account: acct.ID,
+				Time: started.Unix(), Path: "/v1/messages", Model: requestedModel, KeyID: apiKeyID(r), Account: acct.ID,
 				Status: resp.StatusCode, DurationMs: time.Since(started).Milliseconds(), Stream: false,
 				PromptTokens: usage["prompt_tokens"], CompletionTokens: usage["completion_tokens"],
 			})
@@ -97,7 +97,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	s.record(LogEntry{
-		Time: started.Unix(), Path: "/v1/messages", Model: requestedModel,
+		Time: started.Unix(), Path: "/v1/messages", Model: requestedModel, KeyID: apiKeyID(r),
 		Account: acct.ID, Status: resp.StatusCode,
 		DurationMs: time.Since(started).Milliseconds(), Stream: stream,
 	})
@@ -133,17 +133,21 @@ func copyStream(w http.ResponseWriter, r io.Reader) (in, out int, err error) {
 		flusher.Flush()
 	}
 	sniffer := &usageSniffer{}
+	kw := gateway.NewKeepaliveWriter(w, func() {
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+	})
+	defer kw.Close()
 	buf := make([]byte, 32*1024)
 	for {
 		n, rerr := r.Read(buf)
 		if n > 0 {
 			sniffer.Write(buf[:n])
-			if _, werr := w.Write(buf[:n]); werr != nil {
+			if _, werr := kw.Write(buf[:n]); werr != nil {
 				return sniffer.in, sniffer.out, nil
 			}
-			if flusher != nil {
-				flusher.Flush()
-			}
+			kw.Flush()
 		}
 		if rerr != nil {
 			if rerr == io.EOF {
@@ -211,9 +215,9 @@ func writeUpstreamError(w http.ResponseWriter, err error, anthropic bool) {
 	writeOpenAIErr(w, status, message, code)
 }
 
-func (s *Server) logFailure(path, model string, acct *store.Account, err error, started time.Time, stream bool) {
+func (s *Server) logFailure(r *http.Request, path, model string, acct *store.Account, err error, started time.Time, stream bool) {
 	entry := LogEntry{
-		Time: started.Unix(), Path: path, Model: model, Stream: stream,
+		Time: started.Unix(), Path: path, Model: model, KeyID: apiKeyID(r), Stream: stream,
 		Status: http.StatusBadGateway, DurationMs: time.Since(started).Milliseconds(), Error: err.Error(),
 	}
 	if acct != nil {

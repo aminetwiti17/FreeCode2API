@@ -393,5 +393,6 @@ export function renderUsage(stats, accounts) {
     });
   };
   addRows("账号", stats.byAccount);
+  addRows("密钥", stats.byKey);
   addRows("端点", stats.byPath);
 }

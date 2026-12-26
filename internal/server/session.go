@@ -18,7 +18,7 @@ import (
 
 // 管理会话：用短期 token 代替每个管理请求都带明文口令。
 //
-// token = "<过期秒>.<HMAC-SHA256(processSecret, 过期秒)>"；secret 每次进程启动随机，
+// 令牌形如「过期秒 + 点 + 进程内随机密钥算出的 HMAC」；密钥每次进程启动重生成，
 // 重启即失效；口令改了也自然失效（校验时再对一次口令）。
 type sessionStore struct {
 	mu       sync.Mutex

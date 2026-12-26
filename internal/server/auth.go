@@ -46,6 +46,11 @@ func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 			writeDataErr(w, r, http.StatusUnauthorized, "API 密钥无效或已停用", "invalid_request_error")
 			return
 		}
+		if k.RPM > 0 && s.keyLim != nil && !s.keyLim.allow(k.ID, k.RPM) {
+			w.Header().Set("Retry-After", "5")
+			writeDataErr(w, r, http.StatusTooManyRequests, "密钥请求过于频繁（超出每分钟配额）", "rate_limited")
+			return
+		}
 		next(w, r.WithContext(context.WithValue(r.Context(), ctxKeyID, k.ID)))
 	}
 }

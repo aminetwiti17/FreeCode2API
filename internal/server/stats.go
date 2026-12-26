@@ -13,6 +13,7 @@ type statsView struct {
 	Totals    map[string]any `json:"totals"`
 	ByModel   []statRow      `json:"byModel"`
 	ByAccount []statRow      `json:"byAccount"`
+	ByKey     []statRow      `json:"byKey"`
 	ByPath    []statRow      `json:"byPath"`
 	Hourly    []hourBucket   `json:"hourly"`
 }
@@ -52,6 +53,7 @@ func (m *metrics) statsView(startAt time.Time) statsView {
 		},
 		ByModel:   rowsOf(m.byModel),
 		ByAccount: rowsOf(m.acctDetail),
+		ByKey:     rowsOf(m.byKey),
 		ByPath:    rowsOf(m.byPath),
 	}
 	// 24 小时分桶：按时间倒序（最近的在前），缺失的小时补 0 由前端处理。
