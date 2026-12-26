@@ -1876,3 +1876,25 @@ func TestErgoVoucherExpiryHidesModel(t *testing.T) {
 		t.Fatalf("凭证过期后 /v1/models 不应列出 ergo: %s", body)
 	}
 }
+
+// 新账号分配出口：优先挑没被其他账号绑定的出口（一条 IP 对一个账号）。
+func TestNextForNewAccountPrefersUnboundExit(t *testing.T) {
+	proxyA, _ := newRecordingProxy(t)
+	proxyB, _ := newRecordingProxy(t)
+	t.Setenv("FREECODE2API_PROXIES", proxyA+"\n"+proxyB)
+	h := newHarness(t, 1)
+	acct := h.store.Accounts()[0]
+	if err := h.store.UpdateAccount(acct.ID, func(a *store.Account) bool { a.Proxy = proxyA; return true }); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.srv.nextForNewAccount(); got != proxyB {
+		t.Fatalf("nextForNewAccount = %q，期望未绑定的 %q", got, proxyB)
+	}
+	// 两条都被占用时退回轮询，不能返回空。
+	if err := h.store.UpdateAccount(acct.ID, func(a *store.Account) bool { a.Proxy = proxyB; return true }); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.srv.nextForNewAccount(); got == "" {
+		t.Fatal("池子都被占用时应退回轮询，不应返回空")
+	}
+}

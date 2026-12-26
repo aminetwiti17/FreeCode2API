@@ -347,7 +347,7 @@ func (s *Server) enrollAccount(ctx context.Context, refreshToken string, jwk *fr
 		UserID:       session.UserID,
 		RefreshToken: refreshToken,
 		DpopJWK:      jwk,
-		Proxy:        s.proxies.nextForNewAccount(),
+		Proxy:        s.nextForNewAccount(),
 	})
 	if err != nil {
 		return nil, err

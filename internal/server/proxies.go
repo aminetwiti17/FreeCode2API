@@ -86,10 +86,27 @@ func (m *proxyManager) clientFor(raw string) *http.Client {
 	return c
 }
 
-// nextForNewAccount 为新入池账号分配一条出口（轮询）。
-func (m *proxyManager) nextForNewAccount() string {
-	if !m.configured() {
+// nextForNewAccount 为新入池账号挑一条出口：优先没被其他账号占用的（一条 IP 对一个账号），
+// 全被占用时退回普通轮询（跳过死出口）。
+func (s *Server) nextForNewAccount() string {
+	m := s.proxies
+	if m == nil || !m.configured() {
 		return ""
+	}
+	bound := map[string]bool{}
+	for _, a := range s.Store.Accounts() {
+		if a.Proxy != "" {
+			bound[proxy.EgressKey(a.Proxy)] = true
+		}
+	}
+	n := m.pool.Len()
+	for i := 0; i < n; i++ {
+		entry := m.pool.Next()
+		key := proxy.EgressKey(entry)
+		if key == "" || bound[key] || m.health.Fails(key) > 0 {
+			continue
+		}
+		return entry
 	}
 	return m.pickExit()
 }
