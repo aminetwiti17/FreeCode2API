@@ -66,7 +66,7 @@ func TestLiveUpstream(t *testing.T) {
 		"max_tokens": 32,
 		"messages":   []any{map[string]any{"role": "user", "content": "say hi only"}},
 	})
-	resp, err := client.OpenMessages(ctx, cred, body, "")
+	resp, err := client.OpenMessages(ctx, cred, body, Conversation{})
 	if err != nil {
 		t.Fatalf("推理失败: %v", err)
 	}

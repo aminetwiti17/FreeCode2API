@@ -31,6 +31,9 @@ type fakeUpstream struct {
 	// catalogFail 为 true 时模型目录返回 400（测试目录刷新的失败退避）。
 	catalogFail  bool
 	catalogCalls int
+	// convIDs / convCreated 记录推理请求带的会话标识（测试会话亲和）。
+	convIDs     []string
+	convCreated []string
 }
 
 func (f *fakeUpstream) forbid() string {
@@ -95,6 +98,8 @@ func (f *fakeUpstream) handler() http.Handler {
 		f.infCalls++
 		f.lastHeaders = r.Header.Clone()
 		f.lastBody = payload
+		f.convIDs = append(f.convIDs, r.Header.Get("x-freecode-conversation"))
+		f.convCreated = append(f.convCreated, r.Header.Get("x-freecode-conversation-created-at"))
 		fail := f.infCalls <= f.failFirst
 		f.mu.Unlock()
 		if fail {
@@ -1213,5 +1218,57 @@ func TestIdentityProfileBinding(t *testing.T) {
 	}
 	if drift := h.srv.identityDrift(); drift[acct.ID] == "" {
 		t.Fatalf("指纹不一致应报漂移: %v", drift)
+	}
+}
+
+// 同一会话两次请求：落同一账号，且上游看到的会话 id / created-at 复用（吃前缀缓存）。
+func TestConversationAffinitySticky(t *testing.T) {
+	h := newHarness(t, 3)
+	body := `{"model":"free","messages":[{"role":"user","content":"hi"}]}`
+	for i := 0; i < 2; i++ {
+		resp := h.do(t, http.MethodPost, "/v1/chat/completions", body)
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatalf("请求应成功，得到 %d", resp.StatusCode)
+		}
+	}
+	logs := h.srv.logs.Recent(2)
+	if len(logs) != 2 || logs[0].Account != logs[1].Account {
+		t.Fatalf("同一会话应落同一账号，实际 %+v", logs)
+	}
+	h.upstream.mu.Lock()
+	ids, created := append([]string(nil), h.upstream.convIDs...), append([]string(nil), h.upstream.convCreated...)
+	h.upstream.mu.Unlock()
+	if len(ids) != 2 || ids[0] == "" || ids[0] != ids[1] {
+		t.Fatalf("上游会话 id 应复用: %v", ids)
+	}
+	if created[0] != created[1] {
+		t.Fatalf("created-at 应复用: %v", created)
+	}
+
+	// 不同会话 → 会话 id 不同（轮询到别的账号）。
+	resp := h.do(t, http.MethodPost, "/v1/chat/completions",
+		`{"model":"free","messages":[{"role":"user","content":"another"}]}`)
+	resp.Body.Close()
+	h.upstream.mu.Lock()
+	last := h.upstream.convIDs[len(h.upstream.convIDs)-1]
+	h.upstream.mu.Unlock()
+	if last == ids[0] {
+		t.Fatal("不同会话不应复用同一个上游会话 id")
+	}
+
+	// 账号不可用后亲和解除，会话由其它账号接管。
+	acctID := logs[0].Account
+	if err := h.store.UpdateAccount(acctID, func(a *store.Account) bool { a.Disabled = true; return true }); err != nil {
+		t.Fatal(err)
+	}
+	resp = h.do(t, http.MethodPost, "/v1/chat/completions", body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("换号接管应成功，得到 %d", resp.StatusCode)
+	}
+	logs = h.srv.logs.Recent(1)
+	if logs[0].Account == acctID {
+		t.Fatalf("停用的账号不应被选中: %+v", logs)
 	}
 }

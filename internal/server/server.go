@@ -29,6 +29,9 @@ type Server struct {
 	// proxies 是出口代理池运行时（账号级出口绑定 / 健康台账 / 预检）。
 	proxies *proxyManager
 
+	// affinity 是会话亲和表（会话 → 账号 + 上游会话 id）。
+	affinity *affinityTable
+
 	mu    sync.Mutex
 	flows map[string]*deviceFlow
 
@@ -50,14 +53,15 @@ type Config struct {
 // New 构造网关服务，并把 refresh token 轮换回写到状态文件。
 func New(cfg Config) *Server {
 	s := &Server{
-		Store:   cfg.Store,
-		Client:  cfg.Client,
-		Pool:    pool.New(cfg.Store),
-		Version: cfg.Version,
-		startAt: time.Now(),
-		logs:    newLogRing(300),
-		flows:   map[string]*deviceFlow{},
-		proxies: newProxyManager(),
+		Store:    cfg.Store,
+		Client:   cfg.Client,
+		Pool:     pool.New(cfg.Store),
+		Version:  cfg.Version,
+		startAt:  time.Now(),
+		logs:     newLogRing(300),
+		flows:    map[string]*deviceFlow{},
+		proxies:  newProxyManager(),
+		affinity: newAffinityTable(),
 	}
 	// 按账号绑出口：账号有 Proxy 就走该出口，否则走默认（或环境变量全局代理）。
 	s.Client.HTTPFor = func(accountID string) *http.Client {
@@ -178,13 +182,25 @@ const maxAccountAttempts = 4
 //
 // fn 拿到账号后用其凭据发请求；返回的 *HTTPError 决定是冷却换号、封禁换号
 // 还是直接终止（客户端请求本身不合法）。
-func (s *Server) upstreamCall(fn func(acct *store.Account) (*http.Response, error)) (*http.Response, *store.Account, error) {
+//
+// conv 非 nil 时做会话亲和：优先用会话绑定的账号，成功后记住绑定，换号则解除。
+func (s *Server) upstreamCall(conv *conversation, fn func(acct *store.Account) (*http.Response, error)) (*http.Response, *store.Account, error) {
 	excluded := map[string]bool{}
 	var lastErr error
+	preferred := ""
+	if conv != nil {
+		preferred = conv.AccountID
+	}
+	skip := func(a *store.Account) bool { return s.proxies.cooling(a.Proxy) }
 	for attempt := 0; attempt < maxAccountAttempts; attempt++ {
-		acct := s.Pool.PickSkipping(excluded, func(a *store.Account) bool {
-			return s.proxies.cooling(a.Proxy)
-		})
+		var acct *store.Account
+		if preferred != "" {
+			acct = s.Pool.PickID(preferred, excluded, skip)
+			preferred = ""
+		}
+		if acct == nil {
+			acct = s.Pool.PickSkipping(excluded, skip)
+		}
 		if acct == nil {
 			break
 		}
@@ -192,6 +208,10 @@ func (s *Server) upstreamCall(fn func(acct *store.Account) (*http.Response, erro
 		if err == nil {
 			s.proxies.report(acct.Proxy, nil)
 			s.Pool.OK(acct.ID)
+			if conv != nil {
+				conv.AccountID = acct.ID
+				s.affinity.put(conv.Key, acct.ID, conv.ID, conv.CreatedAt)
+			}
 			_ = s.Store.UpdateAccount(acct.ID, func(a *store.Account) bool {
 				a.LastUsedAt = time.Now().Unix()
 				a.LastError = ""
@@ -201,6 +221,11 @@ func (s *Server) upstreamCall(fn func(acct *store.Account) (*http.Response, erro
 		}
 		lastErr = err
 		excluded[acct.ID] = true
+		if conv != nil {
+			// 这个账号不行了：解除亲和，下一个账号接管这个会话。
+			conv.AccountID = ""
+			s.affinity.drop(conv.Key)
+		}
 		httpErr, ok := err.(*freecode.HTTPError)
 		if !ok {
 			// 传输层失败（多为出口问题）：记到出口账上并换号换出口。

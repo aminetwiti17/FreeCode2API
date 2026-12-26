@@ -6,6 +6,7 @@ package store
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -362,14 +363,20 @@ func (s *Store) DeleteKey(id string) (bool, error) {
 
 // ValidKey 校验下游密钥。
 func (s *Store) ValidKey(key string) bool {
+	_, ok := s.MatchKey(key)
+	return ok
+}
+
+// MatchKey 按密钥串找到密钥条目（下游鉴权 + 用量归属用）。
+func (s *Store) MatchKey(key string) (APIKey, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, k := range s.data.Keys {
-		if k.Key == key {
-			return true
+		if subtle.ConstantTimeCompare([]byte(k.Key), []byte(key)) == 1 {
+			return *k, true
 		}
 	}
-	return false
+	return APIKey{}, false
 }
 
 // --- 设置 ---

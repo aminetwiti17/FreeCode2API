@@ -139,3 +139,31 @@ func (p *Pool) Reset(id string) {
 	delete(p.cooldownUntil, id)
 	delete(p.reason, id)
 }
+
+// PickID 指定账号优先：该账号可用（未停用/封禁/不在冷却与 exclude、skip 放行）时直接选它。
+//
+// 用于会话亲和：同一会话固定同一个账号，换取上游会话级前缀缓存与上下文连续性。
+// 不推进轮询游标（其余账号的公平性不受影响）。
+func (p *Pool) PickID(id string, exclude map[string]bool, skip func(a *store.Account) bool) *store.Account {
+	if id == "" {
+		return nil
+	}
+	accounts := p.st.Accounts()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	for i := range accounts {
+		a := accounts[i]
+		if a.ID != id || exclude[a.ID] || a.Disabled || a.Blocked {
+			continue
+		}
+		if until, ok := p.cooldownUntil[a.ID]; ok && now.Before(until) {
+			return nil
+		}
+		if skip != nil && skip(&a) {
+			return nil
+		}
+		return &a
+	}
+	return nil
+}

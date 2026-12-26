@@ -49,10 +49,10 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	stream, _ := payload["stream"].(bool)
-	conversationID := strings.TrimSpace(r.Header.Get("x-freecode-conversation"))
+	conv := s.conversationFor(r, payload, requestedModel)
 
-	resp, acct, err := s.upstreamCall(func(a *store.Account) (*http.Response, error) {
-		return s.Client.OpenMessages(r.Context(), a.Credential(), normalized, conversationID)
+	resp, acct, err := s.upstreamCall(conv, func(a *store.Account) (*http.Response, error) {
+		return s.Client.OpenMessages(r.Context(), a.Credential(), normalized, freecode.Conversation{ID: conv.ID, CreatedAt: conv.CreatedAt})
 	})
 	if err != nil {
 		s.logFailure("/v1/messages", requestedModel, acct, err, started, stream)

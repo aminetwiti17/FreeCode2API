@@ -76,18 +76,32 @@ func (c *Client) FetchCatalog(ctx context.Context, cred *Credential) (*Catalog, 
 	return &out, nil
 }
 
+// Conversation 是上游会话标识。
+//
+// 同一会话复用同一个 id 与 created-at，才能吃到上游的会话级前缀缓存
+// （每条新会话都重新计一次 700+ token 的固定前置）。
+type Conversation struct {
+	ID        string
+	CreatedAt int64 // 毫秒
+}
+
+// NewConversationID 生成一个上游会话 ID。
+func NewConversationID() string { return newUUID() }
+
 // OpenMessages 发起一次 Anthropic Messages 推理请求，返回未读取的响应。
 //
-// 上游返回 Anthropic 协议的 message 或 SSE 事件流；conversationID 用于会话粘性
-// 与上游的账号级排队。
-func (c *Client) OpenMessages(ctx context.Context, cred *Credential, body []byte, conversationID string) (*http.Response, error) {
-	if conversationID == "" {
-		conversationID = newUUID()
+// 上游返回 Anthropic 协议的 message 或 SSE 事件流；conv 用于会话粘性与上游前缀缓存。
+func (c *Client) OpenMessages(ctx context.Context, cred *Credential, body []byte, conv Conversation) (*http.Response, error) {
+	if conv.ID == "" {
+		conv.ID = newUUID()
+	}
+	if conv.CreatedAt == 0 {
+		conv.CreatedAt = time.Now().UnixMilli()
 	}
 	extra := map[string]string{
 		headerSurface:       "desktop",
-		headerConversation:  conversationID,
-		headerConvCreatedAt: fmt.Sprintf("%d", time.Now().UnixMilli()),
+		headerConversation:  conv.ID,
+		headerConvCreatedAt: fmt.Sprintf("%d", conv.CreatedAt),
 	}
 	return c.send(ctx, cred, http.MethodPost, c.APIOrigin, pathMessages, body, extra)
 }

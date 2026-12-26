@@ -1,11 +1,25 @@
 package server
 
 import (
+	"context"
 	"crypto/subtle"
 	"net"
 	"net/http"
 	"strings"
 )
+
+// ctxKeyIDKey 是下游密钥 ID 在请求 context 里的键（conversation 归属与 key 级用量用）。
+type ctxKey string
+
+const ctxKeyID ctxKey = "apiKeyID"
+
+// apiKeyID 取当前请求的下游密钥 ID（未鉴权/回环自举时为空）。
+func apiKeyID(r *http.Request) string {
+	if v, ok := r.Context().Value(ctxKeyID).(string); ok {
+		return v
+	}
+	return ""
+}
 
 // withAuth 校验下游 API 密钥（Authorization: Bearer / x-api-key）。
 //
@@ -27,11 +41,12 @@ func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 			writeDataErr(w, r, http.StatusUnauthorized, "缺少 API 密钥", "invalid_request_error")
 			return
 		}
-		if !s.Store.ValidKey(key) {
+		k, ok := s.Store.MatchKey(key)
+		if !ok {
 			writeDataErr(w, r, http.StatusUnauthorized, "API 密钥无效或已停用", "invalid_request_error")
 			return
 		}
-		next(w, r)
+		next(w, r.WithContext(context.WithValue(r.Context(), ctxKeyID, k.ID)))
 	}
 }
 
