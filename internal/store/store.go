@@ -31,12 +31,12 @@ type Account struct {
 	// 空 = 用主机指纹。按账号持久化：同一账号重启后要是同一台设备。
 	DeviceSalt string `json:"deviceSalt,omitempty"`
 
-	Disabled     bool   `json:"disabled,omitempty"`
-	Blocked      bool          `json:"blocked,omitempty"`
-	BlockReason  string        `json:"blockReason,omitempty"`
-	LastError    string        `json:"lastError,omitempty"`
-	CreatedAt    int64         `json:"createdAt"`
-	LastUsedAt   int64         `json:"lastUsedAt,omitempty"`
+	Disabled    bool   `json:"disabled,omitempty"`
+	Blocked     bool   `json:"blocked,omitempty"`
+	BlockReason string `json:"blockReason,omitempty"`
+	LastError   string `json:"lastError,omitempty"`
+	CreatedAt   int64  `json:"createdAt"`
+	LastUsedAt  int64  `json:"lastUsedAt,omitempty"`
 }
 
 // Credential 把账号转成上游客户端凭据。

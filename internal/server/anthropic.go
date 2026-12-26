@@ -63,8 +63,22 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 
 	writeUpstreamHeaders(w, resp)
 	if stream {
-		copyStream(w, resp.Body)
-	} else {
+		in, out, serr := copyStream(w, resp.Body)
+		entry := LogEntry{
+			Time: started.Unix(), Path: "/v1/messages", Model: requestedModel,
+			Account: acct.ID, Status: resp.StatusCode,
+			DurationMs: time.Since(started).Milliseconds(), Stream: true,
+			PromptTokens: in, CompletionTokens: out,
+		}
+		if canceledError(serr) {
+			entry.Status = statusClientClosedRequest
+		} else if serr != nil {
+			entry.Error = serr.Error()
+		}
+		s.logs.Add(entry)
+		return
+	}
+	{
 		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 		if rerr != nil {
 			logServerError("读取上游响应失败: " + rerr.Error())
@@ -106,8 +120,8 @@ func writeUpstreamHeaders(w http.ResponseWriter, resp *http.Response) {
 	}
 }
 
-// copyStream 把上游 SSE 原样转发并逐块 flush。
-func copyStream(w http.ResponseWriter, r io.Reader) {
+// copyStream 把上游 SSE 原样转发并逐块 flush，同时嗅探本次流的 usage。
+func copyStream(w http.ResponseWriter, r io.Reader) (in, out int, err error) {
 	flusher, _ := w.(http.Flusher)
 	if flusher != nil {
 		w.Header().Set("cache-control", "no-cache")
@@ -117,19 +131,24 @@ func copyStream(w http.ResponseWriter, r io.Reader) {
 	if flusher != nil {
 		flusher.Flush()
 	}
+	sniffer := &usageSniffer{}
 	buf := make([]byte, 32*1024)
 	for {
-		n, err := r.Read(buf)
+		n, rerr := r.Read(buf)
 		if n > 0 {
+			sniffer.Write(buf[:n])
 			if _, werr := w.Write(buf[:n]); werr != nil {
-				return
+				return sniffer.in, sniffer.out, nil
 			}
 			if flusher != nil {
 				flusher.Flush()
 			}
 		}
-		if err != nil {
-			return
+		if rerr != nil {
+			if rerr == io.EOF {
+				return sniffer.in, sniffer.out, nil
+			}
+			return sniffer.in, sniffer.out, rerr
 		}
 	}
 }
@@ -194,6 +213,13 @@ func (s *Server) logFailure(path, model string, acct *store.Account, err error, 
 	}
 	if acct != nil {
 		entry.Account = acct.ID
+	}
+	if canceledError(err) {
+		// 下游客户端自己断开：不是上游故障，不记 error、不刷日志。
+		entry.Status = statusClientClosedRequest
+		entry.Error = ""
+		s.logs.Add(entry)
+		return
 	}
 	var httpErr *freecode.HTTPError
 	if errors.As(err, &httpErr) {

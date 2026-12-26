@@ -40,7 +40,8 @@ func NewChatStreamWriter(w io.Writer, flush func(), model string, includeUsage b
 }
 
 // StreamChatFromMessages 消费 Anthropic SSE 并写出 OpenAI 流；结束后写 [DONE]。
-func StreamChatFromMessages(w io.Writer, flush func(), r io.Reader, model string, includeUsage bool) error {
+// 返回的 writer 里有本次流的 usage（Usage）。
+func StreamChatFromMessages(w io.Writer, flush func(), r io.Reader, model string, includeUsage bool) (*ChatStreamWriter, error) {
 	sw := NewChatStreamWriter(w, flush, model, includeUsage)
 	reader := bufio.NewReaderSize(r, 64*1024)
 	sse := newSSEReader(func() (string, error) { return reader.ReadString('\n') })
@@ -50,7 +51,7 @@ func StreamChatFromMessages(w io.Writer, flush func(), r io.Reader, model string
 			if err == io.EOF {
 				break
 			}
-			return err
+			return sw, err
 		}
 		if ev == nil {
 			break
@@ -67,11 +68,14 @@ func StreamChatFromMessages(w io.Writer, flush func(), r io.Reader, model string
 			continue
 		}
 		if err := sw.Handle(payload); err != nil {
-			return err
+			return sw, err
 		}
 	}
-	return sw.Finish()
+	return sw, sw.Finish()
 }
+
+// Usage 返回本次流的 input / output token 用量（日志用）。
+func (s *ChatStreamWriter) Usage() (in, out int) { return s.usageIn, s.usageOut }
 
 // Handle 处理一个 Anthropic 流事件。
 func (s *ChatStreamWriter) Handle(payload map[string]any) error {

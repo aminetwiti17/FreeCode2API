@@ -334,7 +334,8 @@ type GeminiStreamWriter struct {
 }
 
 // StreamGeminiFromMessages 消费 Anthropic SSE 并写出 Gemini SSE 事件。
-func StreamGeminiFromMessages(w io.Writer, flush func(), r io.Reader, model string) error {
+// 返回的 writer 里有本次流的 usage（Usage）。
+func StreamGeminiFromMessages(w io.Writer, flush func(), r io.Reader, model string) (*GeminiStreamWriter, error) {
 	sw := &GeminiStreamWriter{W: w, Flush: flush, Model: model, toolIdx: map[int]int{}}
 	reader := bufio.NewReaderSize(r, 64*1024)
 	sse := newSSEReader(func() (string, error) { return reader.ReadString('\n') })
@@ -344,7 +345,7 @@ func StreamGeminiFromMessages(w io.Writer, flush func(), r io.Reader, model stri
 			if err == io.EOF {
 				break
 			}
-			return err
+			return sw, err
 		}
 		if ev == nil || ev.Data == "" || ev.Data == "[DONE]" {
 			continue
@@ -354,11 +355,14 @@ func StreamGeminiFromMessages(w io.Writer, flush func(), r io.Reader, model stri
 			continue
 		}
 		if herr := sw.Handle(payload); herr != nil {
-			return herr
+			return sw, herr
 		}
 	}
-	return sw.Finish()
+	return sw, sw.Finish()
 }
+
+// Usage 返回本次流的 prompt / candidates token 用量（日志用）。
+func (s *GeminiStreamWriter) Usage() (in, out int) { return s.prompt, s.cand }
 
 // Handle 处理一个 Anthropic 流事件。
 func (s *GeminiStreamWriter) Handle(payload map[string]any) error {

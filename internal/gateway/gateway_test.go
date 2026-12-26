@@ -298,7 +298,7 @@ func TestStreamChatFromMessagesText(t *testing.T) {
 	}, "\n")
 
 	var out strings.Builder
-	if err := StreamChatFromMessages(&out, nil, strings.NewReader(sse), "free", true); err != nil {
+	if _, err := StreamChatFromMessages(&out, nil, strings.NewReader(sse), "free", true); err != nil {
 		t.Fatalf("流翻译失败: %v", err)
 	}
 	chunks := parseChunks(t, out.String())
@@ -365,7 +365,7 @@ func TestStreamChatFromMessagesToolCall(t *testing.T) {
 	}, "\n")
 
 	var out strings.Builder
-	if err := StreamChatFromMessages(&out, nil, strings.NewReader(sse), "free", false); err != nil {
+	if _, err := StreamChatFromMessages(&out, nil, strings.NewReader(sse), "free", false); err != nil {
 		t.Fatalf("流翻译失败: %v", err)
 	}
 	chunks := parseChunks(t, out.String())

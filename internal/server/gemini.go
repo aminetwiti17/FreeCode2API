@@ -114,13 +114,17 @@ func (s *Server) handleGeminiModel(w http.ResponseWriter, r *http.Request) {
 		}
 		w.WriteHeader(http.StatusOK)
 		flush()
-		serr := gateway.StreamGeminiFromMessages(w, flush, resp.Body, requestedModel)
+		sw, serr := gateway.StreamGeminiFromMessages(w, flush, resp.Body, requestedModel)
+		in, out := sw.Usage()
 		entry := LogEntry{
 			Time: started.Unix(), Path: "/v1beta:streamGenerateContent", Model: requestedModel,
 			Account: acct.ID, Status: http.StatusOK,
 			DurationMs: time.Since(started).Milliseconds(), Stream: true,
+			PromptTokens: in, CompletionTokens: out,
 		}
-		if serr != nil {
+		if canceledError(serr) {
+			entry.Status = statusClientClosedRequest
+		} else if serr != nil {
 			entry.Error = serr.Error()
 		}
 		s.logs.Add(entry)

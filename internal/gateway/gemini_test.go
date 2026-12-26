@@ -205,7 +205,7 @@ func TestStreamGeminiFromMessages(t *testing.T) {
 	}, "\n")
 
 	var out strings.Builder
-	if err := StreamGeminiFromMessages(&out, nil, strings.NewReader(sse), "free"); err != nil {
+	if _, err := StreamGeminiFromMessages(&out, nil, strings.NewReader(sse), "free"); err != nil {
 		t.Fatalf("流翻译失败: %v", err)
 	}
 	var text strings.Builder

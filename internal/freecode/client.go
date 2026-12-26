@@ -3,6 +3,7 @@ package freecode
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -94,7 +95,7 @@ func NewClient() *Client {
 	return &Client{
 		AuthOrigin:  DefaultAuthOrigin,
 		APIOrigin:   DefaultAPIOrigin,
-		HTTP:        &http.Client{Timeout: 0},
+		HTTP:        newHTTPClient(),
 		Version:     DefaultClientVersion,
 		Platform:    nodePlatform(),
 		Arch:        nodeArch(),
@@ -104,6 +105,21 @@ func NewClient() *Client {
 		InstallID:   InstallID(),
 		tokens:      map[string]*Token{},
 	}
+}
+
+// newHTTPClient 是默认出口的上游客户端（未绑代理账号用）。
+//
+// 不设总超时（流式响应可以跑很久），只限制响应头：上游/出口卡住时不能无限挂。
+func newHTTPClient() *http.Client {
+	return &http.Client{Transport: &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 120 * time.Second,
+		IdleConnTimeout:       90 * time.Second,
+		MaxIdleConnsPerHost:   16,
+		ForceAttemptHTTP2:     true,
+	}}
 }
 
 func deviceLabel(platform string) string {
