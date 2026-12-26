@@ -3,6 +3,7 @@ package freecode
 import (
 	"encoding/base64"
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -130,5 +131,59 @@ func TestInstallIDPathUsesAppData(t *testing.T) {
 	}
 	if isValidInstallID("h1_short") {
 		t.Fatal("非法安装号通过了校验")
+	}
+}
+
+func TestDeriveSnapshotPerAccountSalt(t *testing.T) {
+	base := sampleSnapshot()
+	hostID := computeIdentity(base)
+	a := computeIdentity(deriveSnapshot(base, "aaaa1111111111111111111111111111"))
+	b := computeIdentity(deriveSnapshot(base, "bbbb2222222222222222222222222222"))
+	a2 := computeIdentity(deriveSnapshot(base, "aaaa1111111111111111111111111111"))
+
+	if len(a.Fingerprint) != 43 {
+		t.Fatalf("派生指纹长度 %d", len(a.Fingerprint))
+	}
+	if a.Quality != hostID.Quality || a.Quality != "strong" {
+		t.Fatalf("派生后 quality = %s，期望 strong", a.Quality)
+	}
+	if a.Fingerprint != a2.Fingerprint {
+		t.Fatal("同一盐派生的指纹必须稳定（重启后同一台设备）")
+	}
+	if a.Fingerprint == b.Fingerprint {
+		t.Fatal("不同盐必须派生出不同设备指纹")
+	}
+	if a.Fingerprint == hostID.Fingerprint {
+		t.Fatal("派生指纹不能等于主机指纹")
+	}
+	if _, ok := a.Components["os_machine"]; !ok {
+		t.Fatal("派生后丢了 os_machine 组件")
+	}
+	// 派生出来的 machineId 必须是合法 UUID 形状（上游按 UUID 登记设备）。
+	if got := deriveUUID("aaaa1111111111111111111111111111", "machine", base.MachineID); len(got) != 36 || strings.Count(got, "-") != 4 {
+		t.Fatalf("派生 UUID 形状不合法: %q", got)
+	}
+}
+
+func TestClientIdentityPerAccount(t *testing.T) {
+	c := &Client{
+		Identity: computeIdentity(sampleSnapshot()),
+		SaltFor: func(accountID string) string {
+			if accountID == "acc_a" {
+				return "aaaa1111111111111111111111111111"
+			}
+			return ""
+		},
+	}
+	salted := c.clientHeaders("acc_a")[headerMachineIdentity]
+	host := c.clientHeaders("acc_b")[headerMachineIdentity]
+	if salted == "" || host == "" {
+		t.Fatal("缺 x-freecode-machine-identity 头")
+	}
+	if salted == host {
+		t.Fatal("配了设备盐的账号必须与主机指纹不同")
+	}
+	if c.clientHeaders("acc_a")[headerMachineIdentity] != salted {
+		t.Fatal("同一账号的设备指纹必须稳定")
 	}
 }

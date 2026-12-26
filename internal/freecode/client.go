@@ -78,9 +78,14 @@ type Client struct {
 	// 号池按账号绑代理，代理池在 server 层。
 	HTTPFor func(accountID string) *http.Client
 
+	// SaltFor 返回账号的设备盐：非空时该账号用派生出来的独立设备指纹，
+	// 空串（或 nil）表示用主机指纹。由 server 层从 store 读取。
+	SaltFor func(accountID string) string
+
 	mu          sync.Mutex
 	tokens      map[string]*Token
 	refreshLock map[string]*sync.Mutex
+	identities  map[string]*Identity
 }
 
 // NewClient 构造上游客户端，自动探测机器指纹与安装号。
@@ -121,7 +126,10 @@ func detectTimezone() string {
 }
 
 // clientHeaders 是桌面端 freeCodeClientHeaders 的同款客户端标识头。
-func (c *Client) clientHeaders() map[string]string {
+//
+// accountID 非空且该账号配了设备盐时，x-freecode-machine-identity 用账号专属指纹
+// （上游按设备限流，共用主机指纹会让一个 429 打挂整池）。
+func (c *Client) clientHeaders(accountID string) map[string]string {
 	h := map[string]string{
 		"user-agent":  "FreeCode/" + c.Version,
 		headerVersion: c.Version,
@@ -142,12 +150,41 @@ func (c *Client) clientHeaders() map[string]string {
 	if c.InstallID != "" {
 		h[headerInstallation] = c.InstallID
 	}
-	if c.Identity != nil {
-		if enc, err := c.Identity.Encoded(); err == nil {
+	if id := c.identityFor(accountID); id != nil {
+		if enc, err := id.Encoded(); err == nil {
 			h[headerMachineIdentity] = enc
 		}
 	}
 	return h
+}
+
+// identityFor 返回该账号应使用的设备指纹（带缓存）。
+func (c *Client) identityFor(accountID string) *Identity {
+	salt := ""
+	if c.SaltFor != nil && accountID != "" {
+		salt = c.SaltFor(accountID)
+	}
+	if salt == "" {
+		return c.Identity
+	}
+	key := accountID + "\x00" + salt
+	c.mu.Lock()
+	if id := c.identities[key]; id != nil {
+		c.mu.Unlock()
+		return id
+	}
+	c.mu.Unlock()
+	id, err := DetectIdentityFor(salt)
+	if err != nil || id == nil {
+		return c.Identity
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.identities == nil {
+		c.identities = map[string]*Identity{}
+	}
+	c.identities[key] = id
+	return id
 }
 
 // IdentityQuality 报告本机指纹质量（strong 才能过设备校验）。
@@ -261,7 +298,7 @@ func (c *Client) exchange(ctx context.Context, cred *Credential, form map[string
 	if err != nil {
 		return nil, err
 	}
-	for k, v := range c.clientHeaders() {
+	for k, v := range c.clientHeaders(cred.ID) {
 		req.Header.Set(k, v)
 	}
 	req.Header.Set("content-type", "application/x-www-form-urlencoded")
@@ -381,7 +418,7 @@ func (c *Client) roundTrip(ctx context.Context, cred *Credential, method, origin
 		if err != nil {
 			return nil, err
 		}
-		for k, v := range c.clientHeaders() {
+		for k, v := range c.clientHeaders(cred.ID) {
 			req.Header.Set(k, v)
 		}
 		for k, v := range extra {

@@ -447,17 +447,73 @@ var (
 	identityOnce sync.Once
 	identityVal  *Identity
 	identityErr  error
+
+	baseSnapshotOnce sync.Once
+	baseSnapshotVal  machineSnapshot
 )
+
+// hostSnapshot 返回本机硬件快照（进程内缓存，只探测一次）。
+func hostSnapshot() machineSnapshot {
+	baseSnapshotOnce.Do(func() { baseSnapshotVal = hardwareSnapshot() })
+	return baseSnapshotVal
+}
 
 // DetectIdentity 返回本机机器指纹（进程内缓存）。
 func DetectIdentity() (*Identity, error) {
 	identityOnce.Do(func() {
-		identityVal = computeIdentity(hardwareSnapshot())
+		identityVal = computeIdentity(hostSnapshot())
 		if len(identityVal.Fingerprint) != 43 {
 			identityErr = errors.New("machine fingerprint 生成失败")
 		}
 	})
 	return identityVal, identityErr
+}
+
+// DetectIdentityFor 用账号盐从本机快照派生该账号专属的设备指纹。
+//
+// 上游按设备限流（429 model_device_rate_limited）：所有账号共用一份主机指纹时
+// 一个桶满了整池一起挂。salt 必须按账号持久化：同一账号重启后要派生出同一台设备。
+// salt 为空时回退到主机指纹。
+func DetectIdentityFor(salt string) (*Identity, error) {
+	if salt == "" {
+		return DetectIdentity()
+	}
+	id := computeIdentity(deriveSnapshot(hostSnapshot(), salt))
+	if len(id.Fingerprint) != 43 {
+		return nil, errors.New("machine fingerprint 生成失败")
+	}
+	return id, nil
+}
+
+// deriveSnapshot 用账号盐把本机快照派生成该账号的设备快照。
+//
+// machineId / hardware uuid 派生成形状合法的 UUID（保住 quality=strong），
+// hostname 加 6 位盐后缀；其余字段（cpu / mac / os）保持本机真实值。
+func deriveSnapshot(s machineSnapshot, salt string) machineSnapshot {
+	if s.MachineID != "" {
+		s.MachineID = deriveUUID(salt, "machine", s.MachineID)
+	}
+	if s.System.UUID != "" {
+		s.System.UUID = deriveUUID(salt, "uuid", s.System.UUID)
+	}
+	if s.OS.Hostname != "" {
+		s.OS.Hostname = s.OS.Hostname + "-" + saltSuffix(salt)
+	}
+	return s
+}
+
+// deriveUUID 把 (kind, salt, 原值) 派生成形状合法的 UUID（上游按 UUID 形状登记设备）。
+func deriveUUID(salt, kind, base string) string {
+	sum := sha256.Sum256([]byte("freecode:device-salt:v1\x00" + kind + "\x00" + salt + "\x00" + base))
+	b := sum[:16]
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+func saltSuffix(salt string) string {
+	sum := sha256.Sum256([]byte("freecode:device-salt-host:v1\x00" + salt))
+	return hex.EncodeToString(sum[:3])
 }
 
 // InstallID 读取桌面端共享的安装号（%APPDATA%\freecode\installation.json）。

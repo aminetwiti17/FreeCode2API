@@ -35,7 +35,7 @@ func (c *Client) StartDeviceFlow(ctx context.Context) (*DeviceCode, error) {
 	if err != nil {
 		return nil, err
 	}
-	for k, v := range c.clientHeaders() {
+	for k, v := range c.clientHeaders("") {
 		req.Header.Set(k, v)
 	}
 	req.Header.Set("content-type", "application/json")
@@ -82,7 +82,7 @@ func (c *Client) PollDeviceToken(ctx context.Context, deviceCode string, jwk *JW
 	if err != nil {
 		return nil, err
 	}
-	for k, v := range c.clientHeaders() {
+	for k, v := range c.clientHeaders("") {
 		req.Header.Set(k, v)
 	}
 	req.Header.Set("content-type", "application/x-www-form-urlencoded")

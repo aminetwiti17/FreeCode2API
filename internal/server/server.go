@@ -61,6 +61,14 @@ func New(cfg Config) *Server {
 		}
 		return s.proxies.clientFor(acct.Proxy)
 	}
+	// 按账号派生设备指纹：配了 DeviceSalt 的账号在上游是一台独立设备。
+	s.Client.SaltFor = func(accountID string) string {
+		acct, ok := s.Store.Account(accountID)
+		if !ok {
+			return ""
+		}
+		return acct.DeviceSalt
+	}
 	if s.proxies.configured() {
 		log.Printf("代理池已配置：%d 条出口（按账号绑定，未绑定的走默认出口）", s.proxies.pool.Len())
 		if n := s.proxies.assignMissing(s.Store, false); n > 0 {

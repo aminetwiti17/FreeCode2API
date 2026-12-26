@@ -79,6 +79,7 @@ func (s *Server) accountViews() []map[string]any {
 			"lastUsedAt":  a.LastUsedAt,
 			"reason":      reason,
 			"proxy":       proxy.Label(a.Proxy),
+			"deviceSalt":  a.DeviceSalt != "",
 		}
 		if !cooldownUntil.IsZero() && cooldownUntil.After(time.Now()) {
 			view["cooldownUntil"] = cooldownUntil.Unix()
@@ -119,9 +120,10 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"deleted": id})
 	case http.MethodPatch:
 		var body struct {
-			Disabled *bool   `json:"disabled"`
-			Unblock  bool    `json:"unblock"`
-			Proxy    *string `json:"proxy"`
+			Disabled   *bool   `json:"disabled"`
+			Unblock    bool    `json:"unblock"`
+			Proxy      *string `json:"proxy"`
+			DeviceSalt *string `json:"deviceSalt"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeOpenAIErr(w, http.StatusBadRequest, "请求体解析失败", "invalid_request_error")
@@ -133,6 +135,17 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		var deviceSalt string
+		if body.DeviceSalt != nil {
+			deviceSalt = strings.TrimSpace(*body.DeviceSalt)
+			if deviceSalt == "random" {
+				deviceSalt = randomID(32)
+			}
+			if deviceSalt != "" && !validDeviceSalt(deviceSalt) {
+				writeOpenAIErr(w, http.StatusBadRequest, "deviceSalt 需为 8–64 位 hex，或 \"random\"、空串", "invalid_request_error")
+				return
+			}
+		}
 		err := s.Store.UpdateAccount(id, func(a *store.Account) bool {
 			changed := false
 			if body.Disabled != nil && a.Disabled != *body.Disabled {
@@ -141,6 +154,10 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request) {
 			}
 			if body.Proxy != nil && a.Proxy != strings.TrimSpace(*body.Proxy) {
 				a.Proxy = strings.TrimSpace(*body.Proxy)
+				changed = true
+			}
+			if body.DeviceSalt != nil && a.DeviceSalt != deviceSalt {
+				a.DeviceSalt = deviceSalt
 				changed = true
 			}
 			if body.Unblock && (a.Blocked || a.BlockReason != "") {
@@ -464,6 +481,18 @@ func jsonDecodeBody(r *http.Request, v any) error {
 		return nil
 	}
 	return json.Unmarshal(raw, v)
+}
+
+func validDeviceSalt(v string) bool {
+	if len(v) < 8 || len(v) > 64 {
+		return false
+	}
+	for _, c := range v {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 func randomID(n int) string {

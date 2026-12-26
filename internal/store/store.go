@@ -26,7 +26,12 @@ type Account struct {
 	RefreshToken string        `json:"refreshToken"`
 	DpopJWK      *freecode.JWK `json:"dpopJwk"`
 	Proxy        string        `json:"proxy,omitempty"`
-	Disabled     bool          `json:"disabled,omitempty"`
+
+	// DeviceSalt 非空时该账号用派生出来的独立设备指纹（上游按设备限流），
+	// 空 = 用主机指纹。按账号持久化：同一账号重启后要是同一台设备。
+	DeviceSalt string `json:"deviceSalt,omitempty"`
+
+	Disabled     bool   `json:"disabled,omitempty"`
 	Blocked      bool          `json:"blocked,omitempty"`
 	BlockReason  string        `json:"blockReason,omitempty"`
 	LastError    string        `json:"lastError,omitempty"`
