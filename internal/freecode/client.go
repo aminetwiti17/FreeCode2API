@@ -32,7 +32,11 @@ const (
 	grantRefresh    = "refresh_token"
 
 	// DefaultClientVersion 是桌面端当前版本（resources/app/package.json 的 version）。
-	DefaultClientVersion = "0.1.0-rc.2035"
+	// 来源：https://releases.freecode.sh/native/desktop/channels/rc.json（manifest 是 base64 JSON）。
+	// 过旧时上游返 409 client_update_required，此时网关会在 /api/status 里标 clientUpdateRequired。
+	// shortcut: 常量硬编码，上游发新版后需手动跟进（rc 渠道 2026-12-26: 0.1.0-rc.2037），
+	// 需要自动跟进时改为启动时拉 channel manifest。
+	DefaultClientVersion = "0.1.0-rc.2037"
 
 	headerMachineIdentity = "x-freecode-machine-identity"
 	headerInstallation    = "x-freecode-installation"

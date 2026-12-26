@@ -51,6 +51,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"defaultModel":    defaultModel,
 		"modelsFetchedAt": modelsFetchedAt(cache),
 		"keys":            len(s.Store.Keys()),
+		// clientUpdateRequired = 上游回过 409 client_update_required，该升客户端版本号了。
+		"clientUpdateRequired": s.clientOutdated.Load(),
 	})
 }
 

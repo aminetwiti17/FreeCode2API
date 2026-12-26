@@ -115,6 +115,9 @@ func (s *Server) refreshCatalog(ctx context.Context) (*store.ModelsCache, error)
 	return nil, errNoAccount
 }
 
+// catalogFailBackoff 是目录刷新失败后的退避：不要每次 /v1/models 都打一次上游。
+const catalogFailBackoff = 60 * time.Second
+
 // ensureCatalog 在缓存过期或为空时刷新（尽力而为，失败不阻塞请求）。
 func (s *Server) ensureCatalog(ctx context.Context) {
 	cache := s.Store.Models()
@@ -124,7 +127,17 @@ func (s *Server) ensureCatalog(ctx context.Context) {
 	if len(s.Store.Accounts()) == 0 {
 		return
 	}
-	_, _ = s.refreshCatalog(ctx)
+	s.catalogMu.Lock()
+	stillFailing := time.Since(s.catalogFailAt) < catalogFailBackoff
+	s.catalogMu.Unlock()
+	if stillFailing {
+		return
+	}
+	if _, err := s.refreshCatalog(ctx); err != nil {
+		s.catalogMu.Lock()
+		s.catalogFailAt = time.Now()
+		s.catalogMu.Unlock()
+	}
 }
 
 // handleModels 是 GET /v1/models。

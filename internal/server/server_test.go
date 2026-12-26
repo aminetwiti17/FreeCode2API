@@ -28,6 +28,9 @@ type fakeUpstream struct {
 	infCalls  int
 	// forbidCode 非空时推理返回 403 且该错误码。
 	forbidCode string
+	// catalogFail 为 true 时模型目录返回 400（测试目录刷新的失败退避）。
+	catalogFail  bool
+	catalogCalls int
 }
 
 func (f *fakeUpstream) forbid() string {
@@ -67,6 +70,15 @@ func (f *fakeUpstream) handler() http.Handler {
 		}})
 	})
 	mux.HandleFunc("/api/workspace/funded-models", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		f.catalogCalls++
+		fail := f.catalogFail
+		f.mu.Unlock()
+		if fail {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"code":"model_gateway_rejected_request"}`))
+			return
+		}
 		writeJSON(w, 200, map[string]any{
 			"models": []map[string]any{
 				{"id": "free", "label": "DeepSeek 4.1 Flash 12-14"},
@@ -993,5 +1005,66 @@ func TestAccountViewsIncludeProxyLabel(t *testing.T) {
 	}
 	if strings.Contains(body, "secret") {
 		t.Fatal("账号视图不能泄漏代理凭据")
+	}
+}
+
+func TestPickExitSkipsDeadExit(t *testing.T) {
+	proxyA, _ := newRecordingProxy(t)
+	proxyB, _ := newRecordingProxy(t)
+	t.Setenv("FREECODE2API_PROXIES", proxyA+"\n"+proxyB)
+	h := newHarness(t, 1)
+	acct := h.store.Accounts()[0]
+	if err := h.store.UpdateAccount(acct.ID, func(a *store.Account) bool { a.Proxy = proxyB; return true }); err != nil {
+		t.Fatalf("绑定出口失败: %v", err)
+	}
+
+	// proxyA 判过 vpn_blocked：不该再分给新账号，池里只剩 proxyB。
+	h.srv.proxies.report(proxyA, errors.New("上游请求: HTTP 403 (vpn_blocked)"))
+	for i := 0; i < 4; i++ {
+		if got := h.srv.proxies.pickExit(); got != proxyB {
+			t.Fatalf("pickExit = %q，期望 %q（应跳过已失败的出口）", got, proxyB)
+		}
+	}
+
+	// 控制台视图把这条件标成 retired。
+	views := h.srv.proxies.views(h.store.Accounts())
+	seen := false
+	for _, v := range views {
+		if v["label"] == proxy.Label(proxyA) {
+			seen = true
+			if v["retired"] != true {
+				t.Fatalf("失败且无账号的出口应标 retired: %+v", v)
+			}
+		}
+	}
+	if !seen {
+		t.Fatal("视图里找不到 proxyA")
+	}
+}
+
+// 目录刷新失败后 60s 内不再打上游（否则每个 /v1/models 都打一次）。
+func TestCatalogRefreshBacksOffAfterFailure(t *testing.T) {
+	h := newHarness(t, 1)
+	h.upstream.mu.Lock()
+	h.upstream.catalogFail = true
+	h.upstream.mu.Unlock()
+
+	resp := h.do(t, http.MethodGet, "/v1/models", "")
+	resp.Body.Close()
+	h.upstream.mu.Lock()
+	first := h.upstream.catalogCalls
+	h.upstream.mu.Unlock()
+	if first == 0 {
+		t.Fatal("第一次应真的试过刷目录")
+	}
+	for i := 0; i < 2; i++ {
+		resp := h.do(t, http.MethodGet, "/v1/models", "")
+		resp.Body.Close()
+	}
+	h.upstream.mu.Lock()
+	after := h.upstream.catalogCalls
+	h.upstream.mu.Unlock()
+	if after != first {
+		t.Fatalf("退避期内又打了上游：%d → %d 次", first, after)
 	}
 }

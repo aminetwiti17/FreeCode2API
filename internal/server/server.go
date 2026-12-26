@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"freecode2api/internal/freecode"
@@ -31,7 +32,11 @@ type Server struct {
 	flows map[string]*deviceFlow
 
 	// catalogMu 串行化模型目录刷新（避免并发打上游）。
-	catalogMu sync.Mutex
+	catalogMu     sync.Mutex
+	catalogFailAt time.Time
+
+	// clientOutdated 为 true 表示上游报过 409 client_update_required（版本得升）。
+	clientOutdated atomic.Bool
 }
 
 // Config 是构造 Server 的参数。

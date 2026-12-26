@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -215,16 +216,16 @@ func fakeSOCKS5Proxy(t *testing.T, reply byte) string {
 			go func(c net.Conn) {
 				defer c.Close()
 				var head [2]byte
-				if _, err := c.Read(head[:]); err != nil {
+				if _, err := io.ReadFull(c, head[:]); err != nil {
 					return
 				}
 				n := int(head[1])
-				if _, err := c.Read(make([]byte, n)); err != nil {
+				if _, err := io.ReadFull(c, make([]byte, n)); err != nil {
 					return
 				}
 				_, _ = c.Write([]byte{0x05, 0x00})
 				// 读 CONNECT 请求的前 4 字节 + 至少一字节地址
-				if _, err := c.Read(make([]byte, 5)); err != nil {
+				if _, err := io.ReadFull(c, make([]byte, 5)); err != nil {
 					return
 				}
 				_, _ = c.Write([]byte{0x05, reply, 0x00, 0x01, 127, 0, 0, 1, 0x22, 0xb8})

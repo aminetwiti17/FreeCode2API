@@ -89,7 +89,25 @@ func (m *proxyManager) nextForNewAccount() string {
 	if !m.configured() {
 		return ""
 	}
-	return m.pool.Next()
+	return m.pickExit()
+}
+
+// pickExit 轮询取一条出口，跳过已经失败过的死出口（最多绕池一圈）。
+//
+// 池里那些被判过 vpn_blocked 的出口不该再分给新账号：控制台里它们常驻、
+// 永远失败，只会把新账号也拖进冷却。绕满一圈时返回空串（宁可不分）。
+func (m *proxyManager) pickExit() string {
+	n := m.pool.Len()
+	for i := 0; i < n; i++ {
+		entry := m.pool.Next()
+		if entry == "" {
+			return ""
+		}
+		if m.health.Fails(proxy.EgressKey(entry)) == 0 {
+			return entry
+		}
+	}
+	return ""
 }
 
 // cooling 报告某条出口是否在冷却窗口内（冷却中的出口优先避开）。
@@ -168,6 +186,10 @@ func (m *proxyManager) views(accounts []store.Account) []map[string]any {
 			"fails":    fails,
 			"accounts": bindings[key],
 		}
+		// retired = 失败过且没有账号绑着：池里不再分配给新账号。
+		if fails > 0 && len(bindings[key]) == 0 {
+			view["retired"] = true
+		}
 		if !coolingUntil.IsZero() {
 			view["coolingUntil"] = coolingUntil.Unix()
 		}
@@ -240,7 +262,7 @@ func (m *proxyManager) assignMissing(st *store.Store, override bool) int {
 		if a.Proxy != "" && !override {
 			continue
 		}
-		entry := m.pool.Next()
+		entry := m.pickExit()
 		if entry == "" {
 			break
 		}

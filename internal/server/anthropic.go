@@ -224,6 +224,9 @@ func (s *Server) logFailure(path, model string, acct *store.Account, err error, 
 	var httpErr *freecode.HTTPError
 	if errors.As(err, &httpErr) {
 		entry.Status = httpErr.Status
+		if httpErr.Code == "client_update_required" {
+			s.clientOutdated.Store(true)
+		}
 	}
 	s.logs.Add(entry)
 	logServerError(path + " 请求失败: " + err.Error())
