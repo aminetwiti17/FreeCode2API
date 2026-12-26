@@ -37,6 +37,7 @@ type fakeUpstream struct {
 	// ergoAvailable 为 true 时目录里带 ergo（模拟 Ergo 凭证）。
 	dailyBudgetExhausted bool
 	ergoAvailable        bool
+	ergoExhausted        bool // ergo 也 429（模拟凭证到期）
 	// convIDs / convCreated 记录推理请求带的会话标识（测试会话亲和）。
 	convIDs     []string
 	convCreated []string
@@ -66,7 +67,10 @@ func (f *fakeUpstream) catalogModels() []map[string]any {
 func (f *fakeUpstream) budgetExhausted(model any) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.dailyBudgetExhausted && model == "free"
+	if f.dailyBudgetExhausted && model == "free" {
+		return true
+	}
+	return f.ergoExhausted && model == "ergo"
 }
 
 func (f *fakeUpstream) handler() http.Handler {
@@ -1667,5 +1671,101 @@ func TestFreeBudgetExhaustedWithoutErgoDoesNotFallback(t *testing.T) {
 	h.upstream.mu.Unlock()
 	if sentModel != "free" {
 		t.Fatalf("无 ergo 时不应改写模型，实际 %q", sentModel)
+	}
+}
+
+// 回退也失败时：错误响应也带 fallback 头，客户端知道试过 ergo。
+func TestErgoFallbackFailedStillReportsHeader(t *testing.T) {
+	h := newHarness(t, 1)
+	h.upstream.mu.Lock()
+	h.upstream.dailyBudgetExhausted = true
+	h.upstream.ergoAvailable = true
+	h.upstream.ergoExhausted = true
+	h.upstream.mu.Unlock()
+
+	resp := h.do(t, http.MethodPost, "/v1/chat/completions",
+		`{"model":"free","messages":[{"role":"user","content":"hi"}]}`)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("应透传 429，得到 %d", resp.StatusCode)
+	}
+	if got := resp.Header.Get("x-freecode-model-fallback"); got != "free->ergo (failed)" {
+		t.Fatalf("回退失败头不对: %q", got)
+	}
+	if got := resp.Header.Get("x-freecode-upstream-model"); got != "ergo" {
+		t.Fatalf("回退失败时上游模型头应为 ergo，得到 %q", got)
+	}
+}
+
+// /v1/models 合并账号目录里才有的模型（例如只有某个账号有 ergo 凭证）。
+func TestModelsIncludeAccountOnlyModels(t *testing.T) {
+	h := newHarness(t, 1)
+	if err := h.store.SaveModels(store.ModelsCache{
+		Models:       []freecode.CatalogModel{{ID: "free", Label: "DeepSeek"}},
+		DefaultModel: "free",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	acct := h.store.Accounts()[0]
+	h.srv.capMu.Lock()
+	h.srv.capabilities = map[string]*modelCapability{
+		acct.ID: {models: map[string]string{"ergo": "Ergo"}, expires: time.Now().Add(time.Hour)},
+	}
+	h.srv.capMu.Unlock()
+
+	resp := h.do(t, http.MethodGet, "/v1/models", "")
+	body := readBody(t, resp)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("应 200，得到 %d", resp.StatusCode)
+	}
+	if !strings.Contains(body, `"id":"ergo"`) {
+		t.Fatalf("/v1/models 应包含账号目录里的 ergo: %s", body)
+	}
+	if !strings.Contains(body, `"id":"free"`) {
+		t.Fatalf("/v1/models 丢了 free: %s", body)
+	}
+}
+
+// 只在部分账号有的模型（ergo）：只从有该模型的账号里选。
+func TestRestrictedModelRoutesToCapableAccount(t *testing.T) {
+	h := newHarness(t, 2)
+	accounts := h.store.Accounts()
+	// 全局目录只有 free（ergo 不是全局模型）。
+	if err := h.store.SaveModels(store.ModelsCache{
+		Models:       []freecode.CatalogModel{{ID: "free", Label: "DeepSeek"}},
+		DefaultModel: "free",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// 只有 accounts[1] 有 ergo 凭证。
+	h.srv.capMu.Lock()
+	h.srv.capabilities = map[string]*modelCapability{
+		accounts[0].ID: {models: map[string]string{"free": "DeepSeek"}, expires: time.Now().Add(time.Hour)},
+		accounts[1].ID: {models: map[string]string{"free": "DeepSeek", "ergo": "Ergo"}, expires: time.Now().Add(time.Hour)},
+	}
+	h.srv.capMu.Unlock()
+
+	for i := 0; i < 3; i++ {
+		resp := h.do(t, http.MethodPost, "/v1/chat/completions",
+			`{"model":"ergo","messages":[{"role":"user","content":"hi"}]}`)
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatalf("应路由到有 ergo 的账号，得到 %d", resp.StatusCode)
+		}
+		logs := h.srv.logs.Recent(1)
+		if logs[0].Account != accounts[1].ID {
+			t.Fatalf("ergo 请求应落在有凭证的账号 %s，实际 %s", accounts[1].ID, logs[0].Account)
+		}
+	}
+}
+
+// 账号没有该模型（403 unsupported_model_route）：换号但不冷却、不封号。
+func TestModelUnavailableSwitchesAccountWithoutCooldown(t *testing.T) {
+	if !isModelUnavailable(&freecode.HTTPError{Status: http.StatusForbidden, Code: "unsupported_model_route"}) {
+		t.Fatal("unsupported_model_route 应判为模型不可用")
+	}
+	if isExitLevelForbidden(&freecode.HTTPError{Status: http.StatusForbidden, Code: "unsupported_model_route"}) {
+		t.Fatal("模型不可用不应再按出口问题处理（不能冷却出口）")
 	}
 }

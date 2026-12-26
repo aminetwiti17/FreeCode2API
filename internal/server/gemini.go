@@ -102,6 +102,7 @@ func (s *Server) handleGeminiModel(w http.ResponseWriter, r *http.Request) {
 		return s.Client.OpenMessages(r.Context(), a.Credential(), body, freecode.Conversation{ID: conv.ID, CreatedAt: conv.CreatedAt})
 	})
 	if err != nil {
+		writeFallbackFailedHeaders(w, conv)
 		s.logFailure(r, "/v1beta/models", requestedModel, acct, err, started, stream)
 		writeGeminiUpstreamError(w, err)
 		return

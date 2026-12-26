@@ -16,6 +16,14 @@ type statsView struct {
 	ByKey     []statRow      `json:"byKey"`
 	ByPath    []statRow      `json:"byPath"`
 	Hourly    []hourBucket   `json:"hourly"`
+	// ErgoFallbacks 是各账号 free 日额度用尽后改用 ergo 的次数。
+	ErgoFallbacks []fallbackRow `json:"ergoFallbacks"`
+}
+
+// fallbackRow 是一个账号的 ergo 回退次数。
+type fallbackRow struct {
+	Account string `json:"account"`
+	Count   int64  `json:"count"`
 }
 
 type statRow struct {
@@ -56,6 +64,10 @@ func (m *metrics) statsView(startAt time.Time) statsView {
 		ByKey:     rowsOf(m.byKey),
 		ByPath:    rowsOf(m.byPath),
 	}
+	for account, count := range m.ergoFallbacks {
+		view.ErgoFallbacks = append(view.ErgoFallbacks, fallbackRow{Account: account, Count: count})
+	}
+	sort.Slice(view.ErgoFallbacks, func(i, j int) bool { return view.ErgoFallbacks[i].Count > view.ErgoFallbacks[j].Count })
 	// 24 小时分桶：按时间倒序（最近的在前），缺失的小时补 0 由前端处理。
 	for _, b := range m.hourly {
 		if b == nil {

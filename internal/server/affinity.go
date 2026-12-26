@@ -99,6 +99,9 @@ type conversation struct {
 	AccountID string
 	// ServedModel 是本次实际发送给上游的模型（免费额度用尽回退 ergo 时与请求模型不同）。
 	ServedModel string
+	// Fallback 是本次回退的 "free->ergo"；FallbackFailed 表示回退也失败了。
+	Fallback       string
+	FallbackFailed bool
 }
 
 // conversationFor 解析本次请求的会话：先看亲和表，没有再按请求内容推导键并新开一个。

@@ -318,6 +318,7 @@ export function renderUsage(stats, accounts) {
     { k: "总 tokens", v: fmtNum(t.totalTokens || 0), s: "prompt + completion" },
     { k: "平均耗时", v: fmtMs(t.avgDurationMs || 0), s: "全部请求" },
     { k: "运行时长", v: fmtUptime(stats.uptime || 0), s: "统计窗口" },
+    { k: "Ergo 回退", v: fmtNum((stats.ergoFallbacks || []).reduce((n, f) => n + (f.count || 0), 0)), s: "free 用尽改走 ergo" },
     { k: "聚合会话", v: fmtNum(stats.affinitySessions || 0), s: "会话亲和表" },
   ];
   items.forEach((it) => {

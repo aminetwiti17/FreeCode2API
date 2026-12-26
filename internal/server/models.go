@@ -58,7 +58,7 @@ func (s *Server) resolveModel(requested string) (string, error) {
 // catalogModels 返回当前可用模型（缓存优先，缺失时给已知模型）。
 func (s *Server) catalogModels() ([]freecode.CatalogModel, string) {
 	if cache := s.Store.Models(); cache != nil && len(cache.Models) > 0 {
-		return cache.Models, cache.DefaultModel
+		return mergeAccountModels(cache.Models, s.modelsFromAccounts()), cache.DefaultModel
 	}
 	defaultID := "free"
 	var out []freecode.CatalogModel
@@ -70,7 +70,39 @@ func (s *Server) catalogModels() ([]freecode.CatalogModel, string) {
 	if len(out) == 0 {
 		out = knownModels
 	}
-	return out, defaultID
+	return mergeAccountModels(out, s.modelsFromAccounts()), defaultID
+}
+
+// mergeAccountModels 把账号目录里额外的模型并进基础列表（按 id 去重，保持基础顺序）。
+//
+// 例：全局目录来自没 Ergo 凭证的账号（只有 free/gemini-neon），但池里某个账号有
+// ergo 凭证——/v1/models 也要把 ergo 列出来。
+func mergeAccountModels(base []freecode.CatalogModel, extra map[string]string) []freecode.CatalogModel {
+	if len(extra) == 0 {
+		return base
+	}
+	seen := make(map[string]bool, len(base))
+	out := make([]freecode.CatalogModel, 0, len(base)+len(extra))
+	for _, m := range base {
+		seen[m.ID] = true
+		out = append(out, m)
+	}
+	for id, label := range extra {
+		if seen[id] {
+			continue
+		}
+		// 已知模型的展示名优先（上游只给 id 与 label，可能为空）。
+		for _, k := range knownModels {
+			if k.ID == id && label == "" {
+				label = k.Label
+			}
+		}
+		if label == "" {
+			label = id
+		}
+		out = append(out, freecode.CatalogModel{ID: id, Label: label})
+	}
+	return out
 }
 
 // refreshCatalog 用号池里的一个账号刷新模型目录缓存。
@@ -120,6 +152,13 @@ const catalogFailBackoff = 60 * time.Second
 
 // ensureCatalog 在缓存过期或为空时刷新（尽力而为，失败不阻塞请求）。
 func (s *Server) ensureCatalog(ctx context.Context) {
+	s.ensureGlobalCatalog(ctx)
+	// 账号目录缓存（/v1/models 合并与 ergo 回退判断用）：无论全局目录是否新鲜都要补。
+	s.ensureCapabilities(ctx)
+}
+
+// ensureGlobalCatalog 在缓存过期或为空时刷新全局模型目录（尽力而为，失败不阻塞请求）。
+func (s *Server) ensureGlobalCatalog(ctx context.Context) {
 	cache := s.Store.Models()
 	if cache != nil && len(cache.Models) > 0 && time.Since(time.Unix(cache.FetchedAt, 0)) < catalogTTL {
 		return
@@ -138,6 +177,38 @@ func (s *Server) ensureCatalog(ctx context.Context) {
 		s.catalogFailAt = time.Now()
 		s.catalogMu.Unlock()
 	}
+}
+
+// ensureCapabilities 在任一启用账号的目录缓存缺失/过期时刷新一次。
+func (s *Server) ensureCapabilities(ctx context.Context) {
+	accounts := s.Store.Accounts()
+	if len(accounts) == 0 {
+		return
+	}
+	now := time.Now()
+	need := false
+	s.capMu.Lock()
+	for _, a := range accounts {
+		if a.Disabled || a.Blocked {
+			continue
+		}
+		if c := s.capabilities[a.ID]; c == nil || !now.Before(c.expires) {
+			need = true
+			break
+		}
+	}
+	s.capMu.Unlock()
+	if !need {
+		return
+	}
+	// 目录刚刷新失败过：退避期内不再打上游。
+	s.catalogMu.Lock()
+	stillFailing := time.Since(s.catalogFailAt) < catalogFailBackoff
+	s.catalogMu.Unlock()
+	if stillFailing {
+		return
+	}
+	s.refreshCapabilities(ctx)
 }
 
 // handleModels 是 GET /v1/models。

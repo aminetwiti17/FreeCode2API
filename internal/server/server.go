@@ -2,6 +2,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log"
@@ -239,8 +240,18 @@ func (s *Server) upstreamCall(conv *conversation, model string, fn func(acct *st
 	if conv != nil {
 		preferred = conv.AccountID
 	}
+	// 只在部分账号上有的模型（如 ergo 凭证）：先刷新账号目录，再只从有该模型的账号里选。
+	restricted := model != "" && !s.modelIsGlobal(model)
+	if restricted {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		s.refreshCapabilities(ctx)
+		cancel()
+	}
 	skip := func(a *store.Account) bool {
-		return s.proxies.cooling(a.Proxy) || !s.limiter.available(a.ID)
+		if s.proxies.cooling(a.Proxy) || !s.limiter.available(a.ID) {
+			return true
+		}
+		return restricted && !s.accountServesModel(a.ID, model)
 	}
 	for attempt := 0; attempt < maxAccountAttempts; attempt++ {
 		var acct *store.Account
@@ -265,10 +276,16 @@ func (s *Server) upstreamCall(conv *conversation, model string, fn func(acct *st
 		}
 		// free 日额度用尽但账号目录里有 ergo（凭证额度）：同一账号换 ergo 重试同一请求。
 		if he, isHTTP := err.(*freecode.HTTPError); isHTTP && he.Code == "model_user_daily_budget_exhausted" && model == "free" && s.accountHasModel(acct, "ergo") {
+			if conv != nil {
+				conv.Fallback = model + "->ergo"
+			}
 			if resp2, err2 := fn(acct, "ergo"); err2 == nil {
 				s.noteErgoFallback(acct.ID)
 				return s.upstreamSuccess(conv, acct, resp2, release, "ergo"), acct, nil
 			} else {
+				if conv != nil {
+					conv.FallbackFailed = true
+				}
 				err = err2
 			}
 		}
@@ -307,6 +324,9 @@ func (s *Server) upstreamCall(conv *conversation, model string, fn func(acct *st
 				a.LastError = httpErr.Error()
 				return true
 			})
+		case isModelUnavailable(httpErr):
+			// 这个账号没有该模型（例如没有 ergo 凭证）：换个账号试，不冷却出口也不封号。
+			s.Pool.Note(acct.ID, httpErr.Error())
 		case isExitLevelForbidden(httpErr):
 			// 出口 IP 被上游判为 VPN / 路由不支持：坏的是出口，不是账号。
 			// 冷却这条出口并换号，账号保持可用（换条出口就行）。
@@ -385,14 +405,30 @@ func isExitLevelForbidden(e *freecode.HTTPError) bool {
 	if e == nil || e.Status != http.StatusForbidden {
 		return false
 	}
+	// 模型不可用（账号没这个模型/凭证）：不是出口的错，不归出口处理。
+	if isModelUnavailable(e) {
+		return false
+	}
 	switch e.Code {
 	case "vpn_blocked", "proxy_blocked", "ip_blocked", "region_blocked",
-		"unsupported_region", "unsupported_model_route", "session_busy",
+		"unsupported_region", "session_busy",
 		"device_verification_required":
 		return true
 	}
 	// 未知 403：先按出口问题处理（宁可换出口，也不误封可用账号）。
 	return e.Code != "social_login_required"
+}
+
+// isModelUnavailable 判定上游错误是不是「这个账号没有这个模型」（如 ergo 需凭证）。
+func isModelUnavailable(e *freecode.HTTPError) bool {
+	if e == nil {
+		return false
+	}
+	switch e.Code {
+	case "unsupported_model_route", "model_not_available", "model_unavailable", "model_not_found":
+		return e.Status == http.StatusForbidden || e.Status == http.StatusNotFound || e.Status == http.StatusBadRequest
+	}
+	return false
 }
 
 // dailyBudgetCooldown 从上游的 "resets in 9h 26m" 文案里解析冷却时长，兜底 1 小时。
