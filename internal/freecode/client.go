@@ -78,8 +78,9 @@ type Client struct {
 	// 号池按账号绑代理，代理池在 server 层。
 	HTTPFor func(accountID string) *http.Client
 
-	mu     sync.Mutex
-	tokens map[string]*Token
+	mu          sync.Mutex
+	tokens      map[string]*Token
+	refreshLock map[string]*sync.Mutex
 }
 
 // NewClient 构造上游客户端，自动探测机器指纹与安装号。
@@ -184,14 +185,46 @@ func (c *Client) invalidateToken(accountID string) {
 }
 
 // Token 返回可用的 access token，过期则先刷新。
+//
+// 同一账号的刷新串行化：refresh token 每次刷新都会轮换，并发刷新会让输的
+// 请求拿到 invalid_grant（还会被当成传输层失败记到出口账上）。
 func (c *Client) Token(ctx context.Context, cred *Credential) (*Token, error) {
 	if cred == nil || cred.RefreshToken == "" || !cred.JWK.Valid() {
 		return nil, errors.New("账号凭据不完整")
 	}
-	if t := c.cachedToken(cred.ID); t != nil && t.AccessToken != "" && time.Until(t.ExpiresAt) > 30*time.Second {
+	if t := c.freshToken(cred.ID); t != nil {
+		return t, nil
+	}
+	lock := c.refreshMutex(cred.ID)
+	lock.Lock()
+	defer lock.Unlock()
+	// 拿锁后重查：等锁期间可能已经被别的请求刷好了。
+	if t := c.freshToken(cred.ID); t != nil {
 		return t, nil
 	}
 	return c.refreshToken(ctx, cred)
+}
+
+func (c *Client) freshToken(accountID string) *Token {
+	t := c.cachedToken(accountID)
+	if t != nil && t.AccessToken != "" && time.Until(t.ExpiresAt) > 30*time.Second {
+		return t
+	}
+	return nil
+}
+
+func (c *Client) refreshMutex(accountID string) *sync.Mutex {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.refreshLock == nil {
+		c.refreshLock = map[string]*sync.Mutex{}
+	}
+	l := c.refreshLock[accountID]
+	if l == nil {
+		l = &sync.Mutex{}
+		c.refreshLock[accountID] = l
+	}
+	return l
 }
 
 func (c *Client) refreshToken(ctx context.Context, cred *Credential) (*Token, error) {
