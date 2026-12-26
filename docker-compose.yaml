@@ -1,0 +1,40 @@
+# FreeCode2API - Coolify Docker Compose deployment
+services:
+  freecode2api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    expose:
+      - "10088"
+    environment:
+      FREECODE2API_HOST: 0.0.0.0
+      FREECODE2API_PORT: "10088"
+      FREECODE2API_DATA_PATH: /data/freecode2api-data.json
+      FREECODE2API_ADMIN_PASSWORD: ${FREECODE2API_ADMIN_PASSWORD}
+      APPDATA: /data
+      MACHINE_ID: ${MACHINE_ID:-26afd2c5a9314933bd288e46be255ca2}
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        if [ -n "$$MACHINE_ID" ] && [ ! -s /etc/machine-id ]; then
+          printf '%s\n' "$$MACHINE_ID" > /etc/machine-id
+        fi
+        exec /usr/local/bin/freecode2api
+    volumes:
+      - freecode2api-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:10088/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+
+volumes:
+  freecode2api-data:
