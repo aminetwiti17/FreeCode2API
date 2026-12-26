@@ -6,6 +6,7 @@ package store
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
@@ -54,10 +55,14 @@ func (a *Account) Credential() *freecode.Credential {
 }
 
 // APIKey 是下游调用密钥。
+//
+// 盘上只存哈希（sha256）与展示用前缀，不存明文：状态文件泄漏不等于密钥泄漏。
 type APIKey struct {
 	ID        string `json:"id"`
 	Name      string `json:"name"`
-	Key       string `json:"key"`
+	Key       string `json:"key,omitempty"`    // 旧字段（明文），Open 时迁入 Hash
+	Hash      string `json:"hash,omitempty"`   // sha256(明文)
+	Prefix    string `json:"prefix,omitempty"` // 前 11 位，展示用
 	CreatedAt int64  `json:"createdAt"`
 }
 
@@ -109,6 +114,10 @@ func Open(path string) (*Store, error) {
 		}
 		return nil, err
 	}
+	raw, err = decryptState(raw, stateKey())
+	if err != nil {
+		return nil, err
+	}
 	if err := json.Unmarshal(raw, &s.data); err != nil {
 		return nil, err
 	}
@@ -142,6 +151,19 @@ func (s *Store) migrateLocked() bool {
 		a.DeviceSalt = ""
 		changed = true
 	}
+	for _, k := range s.data.Keys {
+		if k.Key == "" {
+			continue
+		}
+		if k.Hash == "" {
+			k.Hash = hashKey(k.Key)
+		}
+		if k.Prefix == "" && len(k.Key) >= 11 {
+			k.Prefix = k.Key[:11]
+		}
+		k.Key = ""
+		changed = true
+	}
 	return changed
 }
 
@@ -155,6 +177,11 @@ func (s *Store) saveLocked() error {
 	body, err := json.MarshalIndent(s.data, "", "  ")
 	if err != nil {
 		return err
+	}
+	if key := stateKey(); key != nil {
+		if body, err = encryptState(body, key); err != nil {
+			return err
+		}
 	}
 	tmp := s.path + ".tmp"
 	if err := os.WriteFile(tmp, body, 0o600); err != nil {
@@ -395,16 +422,33 @@ func (s *Store) RetireExit(key string) error {
 	return s.saveLocked()
 }
 
-// CreateKey 签发一个新密钥。
+// CreateKey 签发一个新密钥。返回值的 Key 是明文（只在此刻出现一次），盘上只留哈希。
 func (s *Store) CreateKey(name string) (APIKey, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if name == "" {
 		name = "default"
 	}
-	k := &APIKey{ID: "key_" + randomHex(4), Name: name, Key: "fc-" + randomHex(24), CreatedAt: time.Now().Unix()}
+	plain := "fc-" + randomHex(24)
+	k := &APIKey{
+		ID:        "key_" + randomHex(4),
+		Name:      name,
+		Hash:      hashKey(plain),
+		Prefix:    plain[:11],
+		CreatedAt: time.Now().Unix(),
+	}
 	s.data.Keys = append(s.data.Keys, k)
-	return *k, s.saveLocked()
+	if err := s.saveLocked(); err != nil {
+		return APIKey{}, err
+	}
+	out := *k
+	out.Key = plain
+	return out, nil
+}
+
+func hashKey(plain string) string {
+	sum := sha256.Sum256([]byte(plain))
+	return hex.EncodeToString(sum[:])
 }
 
 // DeleteKey 删除密钥。
@@ -428,9 +472,17 @@ func (s *Store) ValidKey(key string) bool {
 
 // MatchKey 按密钥串找到密钥条目（下游鉴权 + 用量归属用）。
 func (s *Store) MatchKey(key string) (APIKey, bool) {
+	h := hashKey(key)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, k := range s.data.Keys {
+		if k.Hash != "" {
+			if subtle.ConstantTimeCompare([]byte(k.Hash), []byte(h)) == 1 {
+				return *k, true
+			}
+			continue
+		}
+		// 旧条目（还没迁移）：明文比对
 		if subtle.ConstantTimeCompare([]byte(k.Key), []byte(key)) == 1 {
 			return *k, true
 		}

@@ -98,7 +98,8 @@ func main() {
 	defer stop()
 	go func() {
 		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		srv.Drain()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 		_ = httpServer.Shutdown(shutdownCtx)
 		srv.Close()

@@ -456,7 +456,14 @@ func desktopCredentialPaths() []string {
 func (s *Server) handleKeys(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		writeJSON(w, http.StatusOK, map[string]any{"keys": s.Store.Keys()})
+		// 只给哈希/前缀，不回明文（明文只在签发那一刻出现一次）。
+		views := make([]map[string]any, 0)
+		for _, k := range s.Store.Keys() {
+			views = append(views, map[string]any{
+				"id": k.ID, "name": k.Name, "prefix": k.Prefix, "createdAt": k.CreatedAt,
+			})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"keys": views})
 	case http.MethodPost:
 		var body struct {
 			Name string `json:"name"`

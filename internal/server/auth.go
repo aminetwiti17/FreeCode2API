@@ -76,17 +76,21 @@ func extractAPIKey(r *http.Request) string {
 	return strings.TrimSpace(r.Header.Get("x-api-key"))
 }
 
+// Drain 进入排空状态：不再收新请求，已在飞的请求交给 http.Server.Shutdown 等完。
+func (s *Server) Drain() { s.draining.Store(true) }
+
 // withAdminAuth 保护控制台接口：设置了管理口令就必须带上；未设置时仅回环可用。
+//
+// 支持两种凭证：
+//   - X-Admin-Password: <口令>（兼容旧调用方与控制台）
+//   - X-Admin-Token / Authorization: Bearer <token>（POST /api/session 换的短期会话）
+//
 // 另外对写操作（非 GET/HEAD/OPTIONS）做同源校验，阻断跨站请求伪造。
 func (s *Server) withAdminAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if pw := s.Store.AdminPassword(); pw != "" {
-			supplied := strings.TrimSpace(r.Header.Get("x-admin-password"))
-			if supplied == "" {
-				supplied = extractAPIKey(r)
-			}
-			if subtle.ConstantTimeCompare([]byte(supplied), []byte(pw)) != 1 {
-				writeOpenAIErr(w, http.StatusUnauthorized, "管理口令缺失或错误", "invalid_request_error")
+			if !s.adminAuthorized(r, pw) {
+				writeOpenAIErr(w, http.StatusUnauthorized, "管理口令或会话无效", "invalid_request_error")
 				return
 			}
 		} else if !isLoopback(r.RemoteAddr) {
@@ -107,6 +111,30 @@ func (s *Server) withAdminAuth(next http.HandlerFunc) http.HandlerFunc {
 		}
 		next(w, r)
 	}
+}
+
+// adminAuthorized 校验管理凭证：短期会话 token 优先，其次明文口令头。
+func (s *Server) adminAuthorized(r *http.Request, pw string) bool {
+	if tok := adminToken(r); tok != "" && s.sessions != nil && s.sessions.valid(tok) {
+		return true
+	}
+	supplied := strings.TrimSpace(r.Header.Get("x-admin-password"))
+	if supplied == "" {
+		supplied = extractAPIKey(r)
+	}
+	return subtle.ConstantTimeCompare([]byte(supplied), []byte(pw)) == 1
+}
+
+func adminToken(r *http.Request) string {
+	if tok := strings.TrimSpace(r.Header.Get("x-admin-token")); tok != "" {
+		return tok
+	}
+	if auth := r.Header.Get("Authorization"); auth != "" {
+		if rest, ok := strings.CutPrefix(auth, "Bearer "); ok {
+			return strings.TrimSpace(rest)
+		}
+	}
+	return ""
 }
 
 // isLoopback 判断 RemoteAddr 是否来自本机回环。

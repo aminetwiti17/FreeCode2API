@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"os"
 	"strings"
@@ -183,6 +184,7 @@ func (m *proxyManager) views(accounts []store.Account) []map[string]any {
 		fails, coolingUntil, reason := m.health.State(key)
 		view := map[string]any{
 			"label":    proxy.Label(raw),
+			"tag":      proxy.Tag(raw),
 			"key":      key,
 			"fails":    fails,
 			"accounts": bindings[key],
@@ -359,6 +361,23 @@ func (s *Server) handleProxyAssign(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"assigned": assigned, "accounts": s.accountViews()})
 }
 
+// deepCheckExit 用一条出口真的调一次上游 get-session：CONNECT 通不等于上游不封。
+// （线上那 4 条死出口就是 CONNECT 全通、但被判 vpn_blocked。）
+func (s *Server) deepCheckExit(ctx context.Context, entry string) error {
+	acct := s.Pool.Pick(nil)
+	if acct == nil {
+		return errors.New("没有可用账号，无法做上游探活")
+	}
+	hc := s.proxies.clientFor(entry)
+	if hc == nil {
+		return errors.New("出口客户端不可用")
+	}
+	ctx, cancel := context.WithTimeout(freecode.WithHTTPClient(ctx, hc), 20*time.Second)
+	defer cancel()
+	_, err := s.Client.Session(ctx, acct.Credential())
+	return err
+}
+
 // handleProxyCheck 是 POST /api/proxies/check（预检全部出口）。
 func (s *Server) handleProxyCheck(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -367,8 +386,29 @@ func (s *Server) handleProxyCheck(w http.ResponseWriter, r *http.Request) {
 	}
 	var body struct {
 		Force bool `json:"force"`
+		Deep  bool `json:"deep"`
 	}
 	_ = jsonDecodeBody(r, &body)
 	results := s.proxies.checkAll(r.Context(), s.Store.Accounts(), body.Force)
+	if body.Deep {
+		for _, row := range results {
+			if ok, _ := row["ok"].(bool); !ok {
+				continue
+			}
+			entry, _ := row["entry"].(string)
+			if entry == "" {
+				continue
+			}
+			err := s.deepCheckExit(r.Context(), entry)
+			row["upstreamOk"] = err == nil
+			if err != nil {
+				row["upstreamError"] = err.Error()
+				if he, isHTTP := err.(*freecode.HTTPError); isHTTP && isDeadExit(he) {
+					_ = s.Store.RetireExit(proxy.EgressKey(entry))
+					row["retired"] = true
+				}
+			}
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"results": results})
 }

@@ -25,13 +25,15 @@ type Server struct {
 	Pool    *pool.Pool
 	Version string
 
-	startAt time.Time
-	logs    *logRing
-	metrics *metrics
-	ledger  *errorLedger
-	sink    *logSink
-	limiter *accountLimiter
-	breaker *circuitBreaker
+	startAt  time.Time
+	logs     *logRing
+	metrics  *metrics
+	ledger   *errorLedger
+	sink     *logSink
+	limiter  *accountLimiter
+	breaker  *circuitBreaker
+	sessions *sessionStore
+	draining atomic.Bool
 
 	// proxies 是出口代理池运行时（账号级出口绑定 / 健康台账 / 预检）。
 	proxies *proxyManager
@@ -71,6 +73,7 @@ func New(cfg Config) *Server {
 		sink:     openLogSink(strings.TrimSpace(os.Getenv("FREECODE2API_LOG_FILE")), cfg.Store.Path()),
 		limiter:  newAccountLimiter(envIntOr("FREECODE2API_ACCOUNT_CONCURRENCY", 3), envFloatOr("FREECODE2API_ACCOUNT_RPM", 0)),
 		breaker:  newCircuitBreaker(),
+		sessions: newSessionStore(),
 		flows:    map[string]*deviceFlow{},
 		proxies:  newProxyManager(),
 		affinity: newAffinityTable(),
@@ -137,6 +140,7 @@ func New(cfg Config) *Server {
 // Handler 返回带全部路由的 http.Handler。
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	_ = mux
 
 	// 数据面
 	mux.HandleFunc("/v1/models", s.withAuth(s.handleModels))
@@ -166,8 +170,17 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/proxies/assign", s.withAdminAuth(s.handleProxyAssign))
 	mux.HandleFunc("/api/proxies/check", s.withAdminAuth(s.handleProxyCheck))
 	mux.HandleFunc("/api/logs", s.withAdminAuth(s.handleLogs))
+	mux.HandleFunc("/api/session", s.handleSession)
 	mux.HandleFunc("/metrics", s.withAdminAuth(s.handleMetrics))
-	return mux
+	// 排空中的网关：停止接收新请求（已经在飞的流让它跑完）。
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.draining.Load() && r.URL.Path != "/healthz" {
+			w.Header().Set("Retry-After", "5")
+			writeOpenAIErr(w, http.StatusServiceUnavailable, "网关正在重启，请稍后重试", "draining")
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 // Close 释放后台资源（日志文件句柄等）。

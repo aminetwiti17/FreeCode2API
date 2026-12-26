@@ -351,7 +351,7 @@ func (c *Client) exchange(ctx context.Context, cred *Credential, form map[string
 	}
 	req.Header.Set("content-type", "application/x-www-form-urlencoded")
 	req.Header.Set("dpop", proof)
-	resp, err := c.httpClientFor(cred.ID).Do(req)
+	resp, err := c.httpClientFor(ctx, cred.ID).Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("token 请求失败: %w", err)
 	}
@@ -385,11 +385,16 @@ func (c *Client) exchange(ctx context.Context, cred *Credential, form map[string
 }
 
 func (c *Client) httpClient() *http.Client {
-	return c.httpClientFor("")
+	return c.httpClientFor(context.Background(), "")
 }
 
 // httpClientFor 选择某个账号的出口客户端：账号专属代理优先，其次默认客户端。
-func (c *Client) httpClientFor(accountID string) *http.Client {
+//
+// ctx 里带了显式出口（WithHTTPClient，预检探活用）时优先用它。
+func (c *Client) httpClientFor(ctx context.Context, accountID string) *http.Client {
+	if hc := httpClientFromContext(ctx); hc != nil {
+		return hc
+	}
 	if c.HTTPFor != nil && accountID != "" {
 		if hc := c.HTTPFor(accountID); hc != nil {
 			return hc
@@ -399,6 +404,23 @@ func (c *Client) httpClientFor(accountID string) *http.Client {
 		return c.HTTP
 	}
 	return http.DefaultClient
+}
+
+type httpClientCtxKey struct{}
+
+// WithHTTPClient 在 ctx 里指定本次请求使用的 http.Client（出口能力预检用）。
+func WithHTTPClient(ctx context.Context, hc *http.Client) context.Context {
+	return context.WithValue(ctx, httpClientCtxKey{}, hc)
+}
+
+func httpClientFromContext(ctx context.Context) *http.Client {
+	if ctx == nil {
+		return nil
+	}
+	if hc, ok := ctx.Value(httpClientCtxKey{}).(*http.Client); ok {
+		return hc
+	}
+	return nil
 }
 
 // --- 带 DPoP 自证的请求 ---
@@ -477,9 +499,11 @@ func (c *Client) roundTrip(ctx context.Context, cred *Credential, method, origin
 		if body != nil {
 			req.Header.Set("content-type", "application/json")
 		}
-		resp, err := c.httpClientFor(cred.ID).Do(req)
+		resp, err := c.httpClientFor(ctx, cred.ID).Do(req)
 		if err != nil {
-			if ctx.Err() != nil || !isTransient(err) {
+			// 推理是 POST：只有「连接都没建起来」才能安全重试，
+			// 否则可能把已经受理的请求重发一遍（重复生成）。
+			if ctx.Err() != nil || !isTransient(err) || (method != http.MethodGet && !isDialError(err)) {
 				return nil, err
 			}
 			lastErr = err
@@ -495,6 +519,26 @@ func (c *Client) roundTrip(ctx context.Context, cred *Credential, method, origin
 		return nil, herr
 	}
 	return nil, fmt.Errorf("上游连接失败: %w", lastErr)
+}
+
+// isDialError 判定错误是否发生在建连阶段（DNS / TCP / 代理握手）。
+//
+// 只有建连阶段失败才能确定请求体没送到上游，非幂等 POST 才能安全重试。
+func isDialError(err error) bool {
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		switch opErr.Op {
+		case "dial", "proxyconnect":
+			return true
+		}
+	}
+	msg := strings.ToLower(err.Error())
+	for _, marker := range []string{"dial tcp", "dial unix", "proxyconnect", "connection refused", "no such host", "network is unreachable"} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // isTransient 判定传输层瞬时错误（本地代理/上游偶发 EOF、连接重置）。

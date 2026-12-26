@@ -149,3 +149,14 @@ func ReadFile(path string) (string, error) {
 	}
 	return string(raw), nil
 }
+
+// Tag 返回出口的标签（代理串的 #fragment，如 socks5://u:p@h:1080#us-residential）。
+// 标签只用于展示与调度策略，不参与出口的身份比较（EgressKey 仍是 host:port）。
+func Tag(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || !strings.Contains(raw, "#") {
+		return ""
+	}
+	_, tag, _ := strings.Cut(raw, "#")
+	return strings.TrimSpace(tag)
+}

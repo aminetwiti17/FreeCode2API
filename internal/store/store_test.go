@@ -239,3 +239,79 @@ func TestDebouncedUpdateFlushes(t *testing.T) {
 		t.Fatal("Flush 后应落盘")
 	}
 }
+
+// 下游密钥只存哈希；旧明文密钥在 Open 时迁移；列表不带明文。
+func TestKeyHashingAndMigration(t *testing.T) {
+	st := newTestStore(t)
+	created, err := st.CreateKey("k1")
+	if err != nil {
+		t.Fatalf("签发密钥失败: %v", err)
+	}
+	if created.Key == "" || !strings.HasPrefix(created.Key, "fc-") {
+		t.Fatalf("签发应返回明文: %+v", created)
+	}
+	if _, ok := st.MatchKey(created.Key); !ok {
+		t.Fatal("明文应能匹配到密钥")
+	}
+	if _, ok := st.MatchKey("fc-wrong"); ok {
+		t.Fatal("错误密钥不应匹配")
+	}
+	raw, _ := os.ReadFile(st.Path())
+	if strings.Contains(string(raw), created.Key) {
+		t.Fatal("状态文件里不应出现明文密钥")
+	}
+	for _, k := range st.Keys() {
+		if k.Key != "" {
+			t.Fatalf("内存里也不该留明文: %+v", k)
+		}
+	}
+
+	// 旧明文密钥迁移
+	legacy := `{"version":1,"keys":[{"id":"key_old","name":"old","key":"fc-legacyplaintext000000000000000000","createdAt":1}]}`
+	p := filepath.Join(t.TempDir(), "legacy.json")
+	if err := os.WriteFile(p, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ls, err := Open(p)
+	if err != nil {
+		t.Fatalf("打开旧状态失败: %v", err)
+	}
+	if _, ok := ls.MatchKey("fc-legacyplaintext000000000000000000"); !ok {
+		t.Fatal("旧明文密钥应仍可用")
+	}
+	raw, _ = os.ReadFile(p)
+	if strings.Contains(string(raw), "fc-legacyplaintext") {
+		t.Fatal("旧明文应已迁成哈希")
+	}
+}
+
+// 设了 FREECODE2API_STATE_KEY 时状态文件加密落盘，没口令打不开。
+func TestStateEncryption(t *testing.T) {
+	t.Setenv("FREECODE2API_STATE_KEY", "test-secret-key")
+	p := filepath.Join(t.TempDir(), "state.json")
+	st, err := Open(p)
+	if err != nil {
+		t.Fatalf("打开失败: %v", err)
+	}
+	if _, _, err := st.AddAccount(Account{Name: "a", RefreshToken: "rt-secret"}); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(p)
+	if !strings.HasPrefix(string(raw), "FC2A1") || strings.Contains(string(raw), "rt-secret") {
+		t.Fatal("状态文件应加密且不含明文凭据")
+	}
+	// 没口令打不开
+	t.Setenv("FREECODE2API_STATE_KEY", "")
+	if _, err := Open(p); err == nil {
+		t.Fatal("没口令应打不开加密状态文件")
+	}
+	// 口令对了能打开，内容还在
+	t.Setenv("FREECODE2API_STATE_KEY", "test-secret-key")
+	st2, err := Open(p)
+	if err != nil {
+		t.Fatalf("解密打开失败: %v", err)
+	}
+	if len(st2.Accounts()) != 1 || st2.Accounts()[0].RefreshToken != "rt-secret" {
+		t.Fatalf("解密后内容不对: %+v", st2.Accounts())
+	}
+}

@@ -1306,3 +1306,82 @@ func TestUnknownCodeLedgerMetricsAndLogSink(t *testing.T) {
 		t.Fatalf("JSONL 内容不符合预期: %s", raw)
 	}
 }
+
+// 管理会话：口令换短期 token；签发密钥后列表只回前缀不回明文；排空拒新请求。
+func TestAdminSessionKeysMaskingAndDrain(t *testing.T) {
+	h := newHarness(t, 1)
+	if err := h.store.SetAdminPassword("pw-secret"); err != nil {
+		t.Fatal(err)
+	}
+	// 没凭证 → 401
+	if resp := h.do(t, http.MethodGet, "/api/status", ""); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("无凭证应 401，得到 %d", resp.StatusCode)
+	}
+	// 错口令 → 401
+	if resp := h.do(t, http.MethodPost, "/api/session", `{"password":"wrong"}`); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("错口令应 401，得到 %d", resp.StatusCode)
+	}
+	// 对口令 → token
+	sresp := h.do(t, http.MethodPost, "/api/session", `{"password":"pw-secret"}`)
+	defer sresp.Body.Close()
+	var sess struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(sresp.Body).Decode(&sess)
+	if sess.Token == "" {
+		t.Fatalf("未签发会话 token: %d", sresp.StatusCode)
+	}
+	req, _ := http.NewRequest(http.MethodGet, h.ts.URL+"/api/status", nil)
+	req.Header.Set("X-Admin-Token", sess.Token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("带 token 请求失败: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("有效 token 应放行，得到 %d", resp.StatusCode)
+	}
+
+	// 签发密钥：明文只在创建响应里；列表只有前缀
+	adminDo := func(method, path, body string) *http.Response {
+		req, _ := http.NewRequest(method, h.ts.URL+path, strings.NewReader(body))
+		req.Header.Set("X-Admin-Token", sess.Token)
+		req.Header.Set("content-type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("管理请求失败: %v", err)
+		}
+		return resp
+	}
+	kresp := adminDo(http.MethodPost, "/api/keys", `{"name":"k1"}`)
+	defer kresp.Body.Close()
+	var created struct {
+		Key struct {
+			Key    string `json:"key"`
+			Prefix string `json:"prefix"`
+		} `json:"key"`
+	}
+	_ = json.NewDecoder(kresp.Body).Decode(&created)
+	if created.Key.Key == "" {
+		t.Fatal("签发应返回一次明文")
+	}
+	lresp := adminDo(http.MethodGet, "/api/keys", "")
+	defer lresp.Body.Close()
+	body := readBody(t, lresp)
+	if strings.Contains(body, created.Key.Key) {
+		t.Fatalf("列表不应回明文密钥: %s", body)
+	}
+
+	// 排空后除 /healthz 外一律 503
+	h.srv.Drain()
+	dresp := h.do(t, http.MethodPost, "/v1/chat/completions", `{"model":"free","messages":[]}`)
+	dresp.Body.Close()
+	if dresp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("排空中应 503，得到 %d", dresp.StatusCode)
+	}
+	hresp := h.do(t, http.MethodGet, "/healthz", "")
+	hresp.Body.Close()
+	if hresp.StatusCode != 200 {
+		t.Fatalf("健康检查在排空中仍应 200，得到 %d", hresp.StatusCode)
+	}
+}
