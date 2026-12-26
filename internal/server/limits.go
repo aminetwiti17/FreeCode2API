@@ -23,7 +23,7 @@ type accountLimiter struct {
 
 func newAccountLimiter(concurrency int, rpm float64) *accountLimiter {
 	if concurrency <= 0 {
-		concurrency = 3
+		concurrency = 1
 	}
 	return &accountLimiter{
 		concurrency: concurrency,

@@ -42,6 +42,12 @@ type fakeUpstream struct {
 	// convIDs / convCreated 记录推理请求带的会话标识（测试会话亲和）。
 	convIDs     []string
 	convCreated []string
+	// capacityFailFirst 让前 N 次推理返回 529 model_capacity_unavailable。
+	capacityFailFirst int
+	capacityCalls     int
+	// concurrencyFailFirst 让前 N 次推理返回 429 model_account_concurrency_limited。
+	concurrencyFailFirst int
+	concurrencyCalls     int
 }
 
 func (f *fakeUpstream) forbid() string {
@@ -159,6 +165,34 @@ func (f *fakeUpstream) handler() http.Handler {
 			w.WriteHeader(500)
 			_, _ = w.Write([]byte(`{"type":"error","error":{"type":"api_error","message":"boom"}}`))
 			return
+		}
+		if f.concurrencyFailFirst > 0 {
+			f.mu.Lock()
+			concFail := f.concurrencyCalls < f.concurrencyFailFirst
+			if concFail {
+				f.concurrencyCalls++
+			}
+			f.mu.Unlock()
+			if concFail {
+				w.Header().Set("content-type", "application/json")
+				w.WriteHeader(429)
+				_, _ = w.Write([]byte(`{"code":"model_account_concurrency_limited","message":"All runs are busy. Wait for a reply to finish or stop one to keep going."}`))
+				return
+			}
+		}
+		if f.capacityFailFirst > 0 {
+			f.mu.Lock()
+			capFail := f.capacityCalls < f.capacityFailFirst
+			if capFail {
+				f.capacityCalls++
+			}
+			f.mu.Unlock()
+			if capFail {
+				w.Header().Set("content-type", "application/json")
+				w.WriteHeader(529)
+				_, _ = w.Write([]byte(`{"code":"model_capacity_unavailable","message":"Free Code couldn't complete this request right now. Try again in 1 second."}`))
+				return
+			}
 		}
 		if f.budgetExhausted(payload["model"]) {
 			w.Header().Set("content-type", "application/json")
@@ -1896,5 +1930,124 @@ func TestNextForNewAccountPrefersUnboundExit(t *testing.T) {
 	}
 	if got := h.srv.nextForNewAccount(); got == "" {
 		t.Fatal("池子都被占用时应退回轮询，不应返回空")
+	}
+}
+
+// 单账号（并发=1）下两个同时到达的请求应排队完成，不直接 429/502。
+func TestConcurrentRequestsSingleAccountQueued(t *testing.T) {
+	h := newHarness(t, 1)
+	// 模拟上游耗时 200ms，保证第二个请求在第一个占用并发位期间到达。
+	orig := h.upstream.handler()
+	slow := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "inference/v1/messages") {
+			time.Sleep(200 * time.Millisecond)
+		}
+		orig.ServeHTTP(w, r)
+	})
+	slowTS := httptest.NewServer(slow)
+	t.Cleanup(slowTS.Close)
+	h.srv.Client.APIOrigin = slowTS.URL
+	h.srv.Client.AuthOrigin = slowTS.URL
+
+	var wg sync.WaitGroup
+	statuses := make([]int, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			body := `{"model":"free","messages":[{"role":"user","content":"hi"}]}`
+			req, _ := http.NewRequest(http.MethodPost, h.ts.URL+"/v1/chat/completions", strings.NewReader(body))
+			req.Header.Set("content-type", "application/json")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				statuses[idx] = -1
+				return
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			statuses[idx] = resp.StatusCode
+		}(i)
+	}
+	wg.Wait()
+	for i, st := range statuses {
+		if st != 200 {
+			t.Fatalf("并发请求 %d 应排队成功 200，得到 %d", i, st)
+		}
+	}
+}
+
+// 上游 429 model_account_concurrency_limited 时不应把账号打入长冷却，应在 queueWait 内重试成功。
+func TestConcurrencyLimitedRetriesInsteadOfFailing(t *testing.T) {
+	h := newHarness(t, 1)
+	h.srv.queueWait = 10 * time.Second
+	h.upstream.mu.Lock()
+	h.upstream.concurrencyFailFirst = 1
+	h.upstream.mu.Unlock()
+
+	start := time.Now()
+	resp := h.do(t, http.MethodPost, "/v1/chat/completions",
+		`{"model":"free","messages":[{"role":"user","content":"hi"}]}`)
+	body := readBody(t, resp)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("重试后应 200，得到 %d: %s", resp.StatusCode, body)
+	}
+	if elapsed := time.Since(start); elapsed < 900*time.Millisecond {
+		t.Fatalf("应在 429 后等待约 1s 再重试，实际耗时 %v", elapsed)
+	}
+	h.upstream.mu.Lock()
+	conc := h.upstream.concurrencyCalls
+	inf := h.upstream.infCalls
+	h.upstream.mu.Unlock()
+	if conc != 1 || inf != 2 {
+		t.Fatalf("应命中 1 次 429 并发限流并重试成功，concurrencyCalls=%d infCalls=%d", conc, inf)
+	}
+	// 账号不应处于长冷却。
+	acct := h.store.Accounts()[0]
+	if until, _ := h.srv.Pool.Status(acct.ID); !until.IsZero() && until.After(time.Now()) {
+		t.Fatalf("并发限流后账号不应进长冷却: %v", until)
+	}
+}
+
+// 上游 529 model_capacity_unavailable 时应短退避（解析 Try again in N seconds）并重试一轮。
+func TestCapacity529RetriesOnce(t *testing.T) {
+	h := newHarness(t, 1)
+	h.upstream.mu.Lock()
+	h.upstream.capacityFailFirst = 1
+	h.upstream.mu.Unlock()
+
+	start := time.Now()
+	resp := h.do(t, http.MethodPost, "/v1/chat/completions",
+		`{"model":"free","messages":[{"role":"user","content":"hi"}]}`)
+	body := readBody(t, resp)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("529 重试后应 200，得到 %d: %s", resp.StatusCode, body)
+	}
+	if elapsed := time.Since(start); elapsed < 900*time.Millisecond {
+		t.Fatalf("应在 529 后等待约 1s 再重试，实际耗时 %v", elapsed)
+	}
+	h.upstream.mu.Lock()
+	calls := h.upstream.capacityCalls
+	h.upstream.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("应命中一次 529 后成功，capacityCalls=%d", calls)
+	}
+}
+
+func TestCapacityCooldownParsing(t *testing.T) {
+	cases := []struct {
+		msg  string
+		want time.Duration
+	}{
+		{"Free Code couldn't complete this request right now. Try again in 5 seconds.", 5 * time.Second},
+		{"Try again in 2s", 2 * time.Second},
+		{"Try again in 12 second", 12 * time.Second},
+		{"no delay info", 5 * time.Second},
+	}
+	for _, c := range cases {
+		if got := capacityCooldown(c.msg); got != c.want {
+			t.Fatalf("capacityCooldown(%q) = %v, want %v", c.msg, got, c.want)
+		}
 	}
 }

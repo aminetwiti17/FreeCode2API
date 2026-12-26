@@ -58,6 +58,9 @@ type Server struct {
 
 	// clientOutdated 为 true 表示上游报过 409 client_update_required（版本得升）。
 	clientOutdated atomic.Bool
+
+	// queueWait 是所有账号并发位已满时，新请求排队等待空位的最长时间。
+	queueWait time.Duration
 }
 
 // Config 是构造 Server 的参数。
@@ -70,22 +73,26 @@ type Config struct {
 // New 构造网关服务，并把 refresh token 轮换回写到状态文件。
 func New(cfg Config) *Server {
 	s := &Server{
-		Store:    cfg.Store,
-		Client:   cfg.Client,
-		Pool:     pool.New(cfg.Store),
-		Version:  cfg.Version,
-		startAt:  time.Now(),
-		logs:     newLogRing(300),
-		metrics:  newMetrics(),
-		ledger:   newErrorLedger(),
-		sink:     openLogSink(strings.TrimSpace(os.Getenv("FREECODE2API_LOG_FILE")), cfg.Store.Path()),
-		limiter:  newAccountLimiter(envIntOr("FREECODE2API_ACCOUNT_CONCURRENCY", 3), envFloatOr("FREECODE2API_ACCOUNT_RPM", 0)),
-		breaker:  newCircuitBreaker(),
-		sessions: newSessionStore(),
-		keyLim:   newKeyLimiter(),
-		flows:    map[string]*deviceFlow{},
-		proxies:  newProxyManager(),
-		affinity: newAffinityTable(),
+		Store:     cfg.Store,
+		Client:    cfg.Client,
+		Pool:      pool.New(cfg.Store),
+		Version:   cfg.Version,
+		startAt:   time.Now(),
+		logs:      newLogRing(300),
+		metrics:   newMetrics(),
+		ledger:    newErrorLedger(),
+		sink:      openLogSink(strings.TrimSpace(os.Getenv("FREECODE2API_LOG_FILE")), cfg.Store.Path()),
+		limiter:   newAccountLimiter(envIntOr("FREECODE2API_ACCOUNT_CONCURRENCY", 1), envFloatOr("FREECODE2API_ACCOUNT_RPM", 0)),
+		breaker:   newCircuitBreaker(),
+		sessions:  newSessionStore(),
+		keyLim:    newKeyLimiter(),
+		flows:     map[string]*deviceFlow{},
+		proxies:   newProxyManager(),
+		affinity:  newAffinityTable(),
+		queueWait: time.Duration(envIntOr("FREECODE2API_QUEUE_WAIT_SECONDS", 60)) * time.Second,
+	}
+	if s.queueWait <= 0 {
+		s.queueWait = 60 * time.Second
 	}
 	// 按账号绑出口：账号有 Proxy 就走该出口，否则走默认（或环境变量全局代理）。
 	s.Client.HTTPFor = func(accountID string) *http.Client {
@@ -230,7 +237,10 @@ const maxAccountAttempts = 4
 // 遇免费日额度用尽且账号有 ergo 凭证时会用它重试（见 tryErgoFallback）。
 //
 // conv 非 nil 时做会话亲和：优先用会话绑定的账号，成功后记住绑定，换号则解除。
-func (s *Server) upstreamCall(conv *conversation, model string, fn func(acct *store.Account, model string) (*http.Response, error)) (*http.Response, *store.Account, error) {
+func (s *Server) upstreamCall(ctx context.Context, conv *conversation, model string, fn func(acct *store.Account, model string) (*http.Response, error)) (*http.Response, *store.Account, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if !s.breaker.allow() {
 		return nil, nil, errBreakerOpen
 	}
@@ -243,146 +253,300 @@ func (s *Server) upstreamCall(conv *conversation, model string, fn func(acct *st
 	// 只在部分账号上有的模型（如 ergo 凭证）：先刷新账号目录，再只从有该模型的账号里选。
 	restricted := model != "" && !s.modelIsGlobal(model)
 	if restricted {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		s.refreshCapabilities(ctx)
+		rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		s.refreshCapabilities(rctx)
 		cancel()
 	}
-	skip := func(a *store.Account) bool {
-		if s.proxies.cooling(a.Proxy) || !s.limiter.available(a.ID) {
+	// skipBase 只检查出口冷却与账号模型能力（不检查并发位，并发位在 pickSlot 原子抢占）。
+	skipBase := func(a *store.Account) bool {
+		if s.proxies.cooling(a.Proxy) {
 			return true
 		}
 		return restricted && !s.accountServesModel(a.ID, model)
 	}
-	for attempt := 0; attempt < maxAccountAttempts; attempt++ {
-		var acct *store.Account
-		if preferred != "" {
-			acct = s.Pool.PickID(preferred, excluded, skip)
-			preferred = ""
-		}
-		if acct == nil {
-			acct = s.Pool.PickSkipping(excluded, skip)
-		}
-		if acct == nil {
-			break
-		}
-		release, ok := s.limiter.acquire(acct.ID)
-		if !ok {
-			excluded[acct.ID] = true
-			continue
-		}
-		resp, err := fn(acct, model)
-		if err == nil {
-			return s.upstreamSuccess(conv, acct, resp, release, model), acct, nil
-		}
-		// free 日额度用尽但账号目录里有 ergo（凭证额度）：同一账号换 ergo 重试同一请求。
-		if he, isHTTP := err.(*freecode.HTTPError); isHTTP && he.Code == "model_user_daily_budget_exhausted" && model == "free" && s.accountHasModel(acct, "ergo") {
-			if conv != nil {
-				conv.Fallback = model + "->ergo"
+	eligible := func(a *store.Account) bool { return !skipBase(a) }
+	waitUntil := time.Time{}
+	for round := 0; round < 2; round++ {
+		if round > 0 {
+			// 上一轮全部命中 529 容量抖动：等待片刻后清空排除表再试一轮。
+			he, isHTTP := lastErr.(*freecode.HTTPError)
+			if !isHTTP || he.Code != "model_capacity_unavailable" || !s.hasEnabledAccount() {
+				break
 			}
-			if resp2, err2 := fn(acct, "ergo"); err2 == nil {
-				s.noteErgoFallback(acct.ID)
-				return s.upstreamSuccess(conv, acct, resp2, release, "ergo"), acct, nil
-			} else {
+			wait := capacityCooldown(he.Message)
+			if he.RetryAfter > 0 {
+				wait = he.RetryAfter
+			}
+			select {
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			case <-time.After(wait):
+			}
+			excluded = map[string]bool{}
+			lastErr = nil
+		}
+		concurrencyBackoff := time.Duration(0)
+		for attempt := 0; attempt < maxAccountAttempts; {
+			acct, release := s.pickSlot(ctx, &preferred, excluded, eligible, &waitUntil)
+			if acct == nil {
+				break
+			}
+			if ctx.Err() != nil {
+				release()
+				return nil, nil, ctx.Err()
+			}
+			resp, err := fn(acct, model)
+			if err == nil {
+				return s.upstreamSuccess(conv, acct, resp, release, model), acct, nil
+			}
+			// free 日额度用尽但账号目录里有 ergo（凭证额度）：同一账号换 ergo 重试同一请求。
+			if he, isHTTP := err.(*freecode.HTTPError); isHTTP && he.Code == "model_user_daily_budget_exhausted" && model == "free" && s.accountHasModel(acct, "ergo") {
 				if conv != nil {
-					conv.FallbackFailed = true
+					conv.Fallback = model + "->ergo"
 				}
-				// 凭证可能已过期/用尽：把 ergo 从该账号的目录缓存里去掉（/v1/models 不再展示它）。
-				if he2, isHTTP2 := err2.(*freecode.HTTPError); isHTTP2 && (isModelUnavailable(he2) || he2.Code == "model_user_daily_budget_exhausted") {
-					s.forgetAccountModel(acct.ID, "ergo")
-				}
-				err = err2
-			}
-		}
-		release()
-		lastErr = err
-		excluded[acct.ID] = true
-		if conv != nil {
-			// 这个账号不行了：解除亲和，下一个账号接管这个会话。
-			conv.AccountID = ""
-			s.affinity.drop(conv.Key)
-		}
-		httpErr, ok := err.(*freecode.HTTPError)
-		if !ok {
-			// 传输层失败（多为出口问题）：记到出口账上并换号换出口。
-			s.breaker.record(false)
-			s.proxies.report(acct.Proxy, err)
-			s.Pool.Note(acct.ID, err.Error())
-			continue
-		}
-		s.noteUpstreamError(acct.ID, httpErr)
-		if httpErr.Status >= 500 {
-			s.breaker.record(false)
-		}
-		// 拿到上游响应说明出口是通的。
-		s.proxies.report(acct.Proxy, nil)
-		switch {
-		case httpErr.Status == http.StatusUnauthorized || isAccountLevelForbidden(httpErr):
-			// 凭据失效 / 账号自身被策略拒绝：标为封禁，后续不再选用。
-			s.Pool.Block(acct.ID, httpErr.Error())
-			s.Store.UpdateAccountDebounced(acct.ID, func(a *store.Account) bool {
-				if a.Blocked && a.BlockReason == httpErr.Error() {
-					return false
-				}
-				a.Blocked = true
-				a.BlockReason = httpErr.Error()
-				a.LastError = httpErr.Error()
-				return true
-			})
-		case isModelUnavailable(httpErr):
-			// 这个账号没有该模型（例如没有 ergo 凭证）：换个账号试，不冷却出口也不封号。
-			s.Pool.Note(acct.ID, httpErr.Error())
-			// 把该模型从账号目录缓存里去掉（/v1/models 不再展示这个账号没有的模型）。
-			s.forgetAccountModel(acct.ID, model)
-			// 不计入换号次数上限：一个账号没有这个模型，不消耗重试预算；
-			// excluded 保证不会死循环（全部账号试完就停）。
-			attempt--
-		case isExitLevelForbidden(httpErr):
-			// 出口 IP 被上游判为 VPN / 路由不支持：坏的是出口，不是账号。
-			// 冷却这条出口并换号，账号保持可用（换条出口就行）。
-			s.proxies.report(acct.Proxy, httpErr)
-			if isDeadExit(httpErr) && acct.Proxy != "" {
-				// IP 死刑落盘：出口健康台账是进程内的，重启也不会再把这条出口分出去。
-				_ = s.Store.RetireExit(proxy.EgressKey(acct.Proxy))
-				// 顺手把绑在这条死出口上的账号换到可用出口。
-				if s.rebindOffDeadExit(acct.ID) {
-					s.proxies.prune(s.Store.Accounts())
+				if resp2, err2 := fn(acct, "ergo"); err2 == nil {
+					s.noteErgoFallback(acct.ID)
+					return s.upstreamSuccess(conv, acct, resp2, release, "ergo"), acct, nil
+				} else {
+					if conv != nil {
+						conv.FallbackFailed = true
+					}
+					// 凭证可能已过期/用尽：把 ergo 从该账号的目录缓存里去掉（/v1/models 不再展示它）。
+					if he2, isHTTP2 := err2.(*freecode.HTTPError); isHTTP2 && (isModelUnavailable(he2) || he2.Code == "model_user_daily_budget_exhausted") {
+						s.forgetAccountModel(acct.ID, "ergo")
+					}
+					err = err2
 				}
 			}
-			s.Pool.Note(acct.ID, httpErr.Error())
-			s.Store.UpdateAccountDebounced(acct.ID, func(a *store.Account) bool {
-				if a.LastError == httpErr.Error() {
-					return false
+			release()
+			lastErr = err
+			httpErr, ok := err.(*freecode.HTTPError)
+			if !ok {
+				excluded[acct.ID] = true
+				if conv != nil {
+					conv.AccountID = ""
+					s.affinity.drop(conv.Key)
 				}
-				a.LastError = httpErr.Error()
-				return true
-			})
-		case httpErr.Retryable():
-			cooldown := httpErr.RetryAfter
-			if httpErr.Code == "model_user_daily_budget_exhausted" {
-				// 当日额度用尽（"resets in 9h 26m"）：冷却到重置以后再试，别每 45s 撞一次。
-				cooldown = dailyBudgetCooldown(httpErr.Message)
-			} else if cooldown <= 0 {
-				cooldown = 45 * time.Second
+				// 传输层失败（多为出口问题）：记到出口账上并换号换出口。
+				s.breaker.record(false)
+				s.proxies.report(acct.Proxy, err)
+				s.Pool.Note(acct.ID, err.Error())
+				attempt++
+				continue
 			}
-			s.Pool.Cooldown(acct.ID, cooldown, httpErr.Error())
-			s.limiter.drain(acct.ID, cooldown)
-			s.Pool.Note(acct.ID, httpErr.Error())
-			s.Store.UpdateAccountDebounced(acct.ID, func(a *store.Account) bool {
-				if a.LastError == httpErr.Error() {
-					return false
+			s.noteUpstreamError(acct.ID, httpErr)
+			if httpErr.Status >= 500 && httpErr.Code != "model_capacity_unavailable" {
+				s.breaker.record(false)
+			}
+			// 拿到上游响应说明出口是通的。
+			s.proxies.report(acct.Proxy, nil)
+			switch {
+			case httpErr.Code == "model_account_concurrency_limited":
+				// 上游单账号同一时刻只允许一个 run。不把账号打入长冷却、也不解除会话亲和；
+				// 如果池里没有其它空闲账号，短暂退避后重试，直到 queueWait。
+				s.Pool.Note(acct.ID, httpErr.Error())
+				s.Store.UpdateAccountDebounced(acct.ID, func(a *store.Account) bool {
+					if a.LastError == httpErr.Error() {
+						return false
+					}
+					a.LastError = httpErr.Error()
+					return true
+				})
+				if s.queueWait <= 0 {
+					return nil, acct, err
 				}
-				a.LastError = httpErr.Error()
-				return true
-			})
-		default:
-			// 请求本身不合法（400 / 404 / 413 …）：换号也没用，直接返回。
-			return nil, acct, err
+				if waitUntil.IsZero() {
+					waitUntil = time.Now().Add(s.queueWait)
+				}
+				if !time.Now().Before(waitUntil) {
+					return nil, acct, err
+				}
+				concurrencyBackoff += time.Second
+				if concurrencyBackoff > 3*time.Second {
+					concurrencyBackoff = 3 * time.Second
+				}
+				delay := concurrencyBackoff
+				if rem := time.Until(waitUntil); rem < delay {
+					delay = rem
+				}
+				if delay > 0 {
+					select {
+					case <-ctx.Done():
+						return nil, acct, ctx.Err()
+					case <-time.After(delay):
+					}
+				}
+				// 不排除该账号、也不消耗换号次数：重新抢占下一个空闲账号（可能是同一账号恢复）。
+				attempt--
+			case httpErr.Status == http.StatusUnauthorized || isAccountLevelForbidden(httpErr):
+				excluded[acct.ID] = true
+				if conv != nil {
+					conv.AccountID = ""
+					s.affinity.drop(conv.Key)
+				}
+				// 凭据失效 / 账号自身被策略拒绝：标为封禁，后续不再选用。
+				s.Pool.Block(acct.ID, httpErr.Error())
+				s.Store.UpdateAccountDebounced(acct.ID, func(a *store.Account) bool {
+					if a.Blocked && a.BlockReason == httpErr.Error() {
+						return false
+					}
+					a.Blocked = true
+					a.BlockReason = httpErr.Error()
+					a.LastError = httpErr.Error()
+					return true
+				})
+				attempt++
+			case isModelUnavailable(httpErr):
+				excluded[acct.ID] = true
+				if conv != nil {
+					conv.AccountID = ""
+					s.affinity.drop(conv.Key)
+				}
+				// 这个账号没有该模型（例如没有 ergo 凭证）：换个账号试，不冷却出口也不封号。
+				s.Pool.Note(acct.ID, httpErr.Error())
+				// 把该模型从账号目录缓存里去掉（/v1/models 不再展示这个账号没有的模型）。
+				s.forgetAccountModel(acct.ID, model)
+				// 不计入换号次数上限：excluded 保证不会死循环（全部账号试完就停）。
+				attempt--
+			case isExitLevelForbidden(httpErr):
+				excluded[acct.ID] = true
+				if conv != nil {
+					conv.AccountID = ""
+					s.affinity.drop(conv.Key)
+				}
+				// 出口 IP 被上游判为 VPN / 路由不支持：坏的是出口，不是账号。
+				// 冷却这条出口并换号，账号保持可用（换条出口就行）。
+				s.proxies.report(acct.Proxy, httpErr)
+				if isDeadExit(httpErr) && acct.Proxy != "" {
+					// IP 死刑落盘：出口健康台账是进程内的，重启也不会再把这条出口分出去。
+					_ = s.Store.RetireExit(proxy.EgressKey(acct.Proxy))
+					// 顺手把绑在这条死出口上的账号换到可用出口。
+					if s.rebindOffDeadExit(acct.ID) {
+						s.proxies.prune(s.Store.Accounts())
+					}
+				}
+				s.Pool.Note(acct.ID, httpErr.Error())
+				s.Store.UpdateAccountDebounced(acct.ID, func(a *store.Account) bool {
+					if a.LastError == httpErr.Error() {
+						return false
+					}
+					a.LastError = httpErr.Error()
+					return true
+				})
+				attempt++
+			case httpErr.Retryable():
+				excluded[acct.ID] = true
+				if conv != nil {
+					conv.AccountID = ""
+					s.affinity.drop(conv.Key)
+				}
+				cooldown := httpErr.RetryAfter
+				switch httpErr.Code {
+				case "model_user_daily_budget_exhausted":
+					// 当日额度用尽（"resets in 9h 26m"）：冷却到重置以后再试，别每 45s 撞一次。
+					cooldown = dailyBudgetCooldown(httpErr.Message)
+				case "model_capacity_unavailable":
+					// 上游容量抖动（"Try again in 5 seconds"）：短冷却几秒，本轮结束后重试一轮。
+					cooldown = capacityCooldown(httpErr.Message)
+					if httpErr.RetryAfter > 0 {
+						cooldown = httpErr.RetryAfter
+					}
+				default:
+					if cooldown <= 0 {
+						cooldown = 45 * time.Second
+					}
+				}
+				s.Pool.Cooldown(acct.ID, cooldown, httpErr.Error())
+				if httpErr.Code != "model_capacity_unavailable" {
+					s.limiter.drain(acct.ID, cooldown)
+				}
+				s.Pool.Note(acct.ID, httpErr.Error())
+				s.Store.UpdateAccountDebounced(acct.ID, func(a *store.Account) bool {
+					if a.LastError == httpErr.Error() {
+						return false
+					}
+					a.LastError = httpErr.Error()
+					return true
+				})
+				attempt++
+			default:
+				// 请求本身不合法（400 / 404 / 413 …）：换号也没用，直接返回。
+				return nil, acct, err
+			}
 		}
 	}
 	if lastErr != nil {
 		return nil, nil, lastErr
 	}
-	return nil, nil, errNoAccount
+	if ctx.Err() != nil {
+		return nil, nil, ctx.Err()
+	}
+	if !s.hasEnabledAccount() {
+		return nil, nil, errNoAccount
+	}
+	if s.Pool.HasWhere(nil, eligible) {
+		return nil, nil, errAllAccountsBusy
+	}
+	return nil, nil, errAccountsCooling
+}
+
+// pickSlot 抢占一个空闲并发槽并返回账号与释放函数；没有空闲槽时若仍有未排除且
+// 未冷却的账号（只是并发/RPM 满）则轮询等待，直到 waitUntil。
+func (s *Server) pickSlot(ctx context.Context, preferred *string, excluded map[string]bool, eligible func(*store.Account) bool, waitUntil *time.Time) (*store.Account, func()) {
+	skip := func(a *store.Account) bool { return !eligible(a) }
+	for {
+		var acct *store.Account
+		if *preferred != "" {
+			acct = s.Pool.PickID(*preferred, excluded, skip)
+			*preferred = ""
+		}
+		if acct == nil {
+			acct = s.Pool.PickWhere(excluded, eligible)
+		}
+		if acct != nil {
+			if rel, ok := s.limiter.acquire(acct.ID); ok {
+				return acct, rel
+			}
+		}
+		if !s.Pool.HasWhere(excluded, eligible) || s.queueWait <= 0 {
+			return nil, nil
+		}
+		if waitUntil.IsZero() {
+			*waitUntil = time.Now().Add(s.queueWait)
+		}
+		if !time.Now().Before(*waitUntil) {
+			return nil, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, nil
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+// capacityCooldown 从上游 529 文案里解析 "Try again in N seconds"，兜底 5 秒。
+func capacityCooldown(msg string) time.Duration {
+	re := regexp.MustCompile(`(?i)try again in\s+(\d+)\s*(?:s(?:ec(?:ond)?s?)?)?`)
+	m := re.FindStringSubmatch(msg)
+	if m == nil {
+		return 5 * time.Second
+	}
+	sec, _ := strconv.Atoi(m[1])
+	if sec <= 0 || sec > 30 {
+		return 5 * time.Second
+	}
+	return time.Duration(sec) * time.Second
+}
+
+// hasEnabledAccount 报告号池里是否还有未停用且未封禁的账号。
+func (s *Server) hasEnabledAccount() bool {
+	for _, a := range s.Store.Accounts() {
+		if !a.Disabled && !a.Blocked {
+			return true
+		}
+	}
+	return false
 }
 
 // upstreamHTTPError 把错误还原成 *freecode.HTTPError（非上游错误返回 false）。

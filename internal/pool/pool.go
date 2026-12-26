@@ -92,6 +92,35 @@ func (p *Pool) PickSkipping(exclude map[string]bool, skip func(a *store.Account)
 	return acct
 }
 
+// PickWhere 选出下一个满足 eligible 的可用账号（未排除、未停用、未封禁、未冷却）。
+// 与 PickSkipping 不同：全部被 eligible 拒绝时直接返回 nil，不回退到不满足条件的账号。
+func (p *Pool) PickWhere(exclude map[string]bool, eligible func(a *store.Account) bool) *store.Account {
+	accounts := p.st.Accounts()
+	if len(accounts) == 0 {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	total := len(accounts)
+	for i := 0; i < total; i++ {
+		idx := (p.cursor + i) % total
+		a := &accounts[idx]
+		if exclude[a.ID] || a.Disabled || a.Blocked {
+			continue
+		}
+		if until, ok := p.cooldownUntil[a.ID]; ok && now.Before(until) {
+			continue
+		}
+		if eligible != nil && !eligible(a) {
+			continue
+		}
+		p.cursor = (idx + 1) % total
+		return a
+	}
+	return nil
+}
+
 // Cooldown 让账号进入冷却（Retry-After 或退避）。
 func (p *Pool) Cooldown(id string, d time.Duration, reason string) {
 	p.mu.Lock()
@@ -138,6 +167,31 @@ func (p *Pool) Reset(id string) {
 	defer p.mu.Unlock()
 	delete(p.cooldownUntil, id)
 	delete(p.reason, id)
+}
+
+// HasWhere 报告是否存在满足 eligible 的可用账号（不推进轮询游标）。
+func (p *Pool) HasWhere(exclude map[string]bool, eligible func(a *store.Account) bool) bool {
+	accounts := p.st.Accounts()
+	if len(accounts) == 0 {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	for i := range accounts {
+		a := &accounts[i]
+		if exclude[a.ID] || a.Disabled || a.Blocked {
+			continue
+		}
+		if until, ok := p.cooldownUntil[a.ID]; ok && now.Before(until) {
+			continue
+		}
+		if eligible != nil && !eligible(a) {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 // PickID 指定账号优先：该账号可用（未停用/封禁/不在冷却与 exclude、skip 放行）时直接选它。

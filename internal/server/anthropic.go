@@ -47,7 +47,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	stream, _ := payload["stream"].(bool)
 	conv := s.conversationFor(r, payload, requestedModel)
 
-	resp, acct, err := s.upstreamCall(conv, upstreamModel, func(a *store.Account, model string) (*http.Response, error) {
+	resp, acct, err := s.upstreamCall(r.Context(), conv, upstreamModel, func(a *store.Account, model string) (*http.Response, error) {
 		payload["model"] = model
 		body, merr := json.Marshal(payload)
 		if merr != nil {
@@ -85,6 +85,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 		if rerr != nil {
 			logServerError("读取上游响应失败: " + rerr.Error())
+			writeAnthropicErr(w, http.StatusBadGateway, "读取上游响应失败", "api_error")
 			return
 		}
 		w.WriteHeader(resp.StatusCode)
@@ -191,22 +192,27 @@ func writeUpstreamError(w http.ResponseWriter, err error, anthropic bool) {
 	if errors.Is(err, errBreakerOpen) {
 		status = http.StatusServiceUnavailable
 		code = "upstream_unavailable"
-	}
-	var httpErr *freecode.HTTPError
-	if errors.As(err, &httpErr) {
-		status = httpErr.Status
-		code = httpErr.Code
-		if httpErr.Message != "" {
-			message = httpErr.Message
-		} else if len(httpErr.Body) > 0 && len(httpErr.Body) < 2048 {
-			message = strings.TrimSpace(string(httpErr.Body))
-		}
-		// 上游本身就是 Anthropic 协议：错误体已经是 Anthropic 形状时原样回传。
-		if anthropic {
-			var payload map[string]any
-			if json.Unmarshal(httpErr.Body, &payload) == nil && payload["type"] == "error" {
-				writeJSON(w, status, payload)
-				return
+	} else if errors.Is(err, errAllAccountsBusy) || errors.Is(err, errAccountsCooling) {
+		w.Header().Set("Retry-After", "5")
+		status = http.StatusTooManyRequests
+		code = "rate_limited"
+	} else {
+		var httpErr *freecode.HTTPError
+		if errors.As(err, &httpErr) {
+			status = httpErr.Status
+			code = httpErr.Code
+			if httpErr.Message != "" {
+				message = httpErr.Message
+			} else if len(httpErr.Body) > 0 && len(httpErr.Body) < 2048 {
+				message = strings.TrimSpace(string(httpErr.Body))
+			}
+			// 上游本身就是 Anthropic 协议：错误体已经是 Anthropic 形状时原样回传。
+			if anthropic {
+				var payload map[string]any
+				if json.Unmarshal(httpErr.Body, &payload) == nil && payload["type"] == "error" {
+					writeJSON(w, status, payload)
+					return
+				}
 			}
 		}
 	}
@@ -229,6 +235,11 @@ func (s *Server) logFailure(r *http.Request, path, model string, acct *store.Acc
 		// 下游客户端自己断开：不是上游故障，不记 error、不刷日志。
 		entry.Status = statusClientClosedRequest
 		entry.Error = ""
+		s.record(entry)
+		return
+	}
+	if errors.Is(err, errAllAccountsBusy) || errors.Is(err, errAccountsCooling) {
+		entry.Status = http.StatusTooManyRequests
 		s.record(entry)
 		return
 	}

@@ -58,7 +58,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	conv := s.conversationFor(r, payload, requestedModel)
 
-	resp, acct, err := s.upstreamCall(conv, upstreamModel, func(a *store.Account, model string) (*http.Response, error) {
+	resp, acct, err := s.upstreamCall(r.Context(), conv, upstreamModel, func(a *store.Account, model string) (*http.Response, error) {
 		translated["model"] = model
 		body, merr := json.Marshal(translated)
 		if merr != nil {

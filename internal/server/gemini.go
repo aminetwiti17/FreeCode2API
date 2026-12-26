@@ -93,7 +93,7 @@ func (s *Server) handleGeminiModel(w http.ResponseWriter, r *http.Request) {
 	}
 	conv := s.conversationFor(r, payload, requestedModel)
 
-	resp, acct, err := s.upstreamCall(conv, upstreamModel, func(a *store.Account, model string) (*http.Response, error) {
+	resp, acct, err := s.upstreamCall(r.Context(), conv, upstreamModel, func(a *store.Account, model string) (*http.Response, error) {
 		translated["model"] = model
 		body, merr := json.Marshal(translated)
 		if merr != nil {
@@ -194,8 +194,10 @@ func writeGeminiUpstreamError(w http.ResponseWriter, err error) {
 	message := err.Error()
 	if errors.Is(err, errBreakerOpen) {
 		status = http.StatusServiceUnavailable
-	}
-	if httpErr, ok := upstreamHTTPError(err); ok {
+	} else if errors.Is(err, errAllAccountsBusy) || errors.Is(err, errAccountsCooling) {
+		w.Header().Set("Retry-After", "5")
+		status = http.StatusTooManyRequests
+	} else if httpErr, ok := upstreamHTTPError(err); ok {
 		status = httpErr.Status
 		if httpErr.Message != "" {
 			message = httpErr.Message

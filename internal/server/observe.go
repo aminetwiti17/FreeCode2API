@@ -28,6 +28,8 @@ var knownUpstreamCodes = map[string]bool{
 	"session_busy":                      true,
 	"model_device_rate_limited":         true,
 	"model_user_daily_budget_exhausted": true,
+	"model_account_concurrency_limited": true,
+	"model_capacity_unavailable":        true,
 	"invalid_grant":                     true,
 	"authorization_pending":             true,
 	"slow_down":                         true,

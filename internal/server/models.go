@@ -23,7 +23,11 @@ var knownModels = []freecode.CatalogModel{
 
 const catalogTTL = 10 * time.Minute
 
-var errNoAccount = errors.New("没有可用账号：请先在控制台添加账号（设备登录）")
+var (
+	errNoAccount       = errors.New("没有可用账号：请先在控制台添加账号（设备登录）")
+	errAllAccountsBusy = errors.New("所有账号正在处理其他请求，请稍后重试")
+	errAccountsCooling = errors.New("所有账号暂时冷却中，请稍后重试")
+)
 
 // resolveModel 把客户端请求的模型名解析成上游模型 ID。
 //
