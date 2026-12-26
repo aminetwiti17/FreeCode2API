@@ -1472,3 +1472,20 @@ func TestKeyUsageAndRPM(t *testing.T) {
 		t.Fatalf("超出 RPM 配额应 429，得到 %d", got)
 	}
 }
+
+// 没有绑出口（全局出口）的多个账号也能各自换身份：ExitKey 空不算冲突。
+func TestRotateIdentityWithoutProxyMultipleAccounts(t *testing.T) {
+	h := newHarness(t, 2) // harness 默认不配代理池 → 账号 Proxy 为空
+	for _, a := range h.store.Accounts() {
+		resp := h.do(t, http.MethodPost, "/api/accounts/"+a.ID+"/rotate-identity", "")
+		body := readBody(t, resp)
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatalf("%s 换身份失败: %d %s", a.ID, resp.StatusCode, body)
+		}
+		got, _ := h.store.Account(a.ID)
+		if got.Profile == nil || got.Profile.ExitKey != "" {
+			t.Fatalf("无出口账号的档案 ExitKey 应为空: %+v", got.Profile)
+		}
+	}
+}

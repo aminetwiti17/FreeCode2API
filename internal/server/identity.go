@@ -64,12 +64,17 @@ func (s *Server) rotateIdentity(acct store.Account, entry, reason string) (*free
 	if reason == "" {
 		reason = freecode.ProfileReasonManual
 	}
+	// 没绑出口（空串）时档案的 ExitKey 也留空：出口唯一性只对真实出口生效。
+	exitKey := ""
+	if entry != "" {
+		exitKey = proxy.EgressKey(entry)
+	}
 	var next *freecode.Profile
 	var err error
 	if acct.Profile != nil {
-		next, err = acct.Profile.NextEpoch(proxy.EgressKey(entry), reason)
+		next, err = acct.Profile.NextEpoch(exitKey, reason)
 	} else {
-		next, err = freecode.NewProfile(1, proxy.EgressKey(entry), reason)
+		next, err = freecode.NewProfile(1, exitKey, reason)
 	}
 	if err != nil {
 		return nil, err
@@ -78,7 +83,11 @@ func (s *Server) rotateIdentity(acct store.Account, entry, reason string) (*free
 	if c := s.Client; c != nil {
 		next.Platform, next.Arch, next.DeviceLabel, next.Timezone = c.Platform, c.Arch, c.DeviceLabel, c.Timezone
 	}
-	if err := s.Store.SetProfileAndProxy(acct.ID, next, &entry); err != nil {
+	var proxyPtr *string
+	if entry != "" {
+		proxyPtr = &entry
+	}
+	if err := s.Store.SetProfileAndProxy(acct.ID, next, proxyPtr); err != nil {
 		return nil, err
 	}
 	return next, nil

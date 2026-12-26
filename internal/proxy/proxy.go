@@ -137,7 +137,13 @@ func Label(raw string) string {
 }
 
 // EgressKey 是出口的归一化比较键：小写 host:port（去掉 scheme 与凭据）。
+//
+// 空代理串返回空串（不能回退成 Label 的 "-"：那会把“没绑出口”当成同一条出口，
+// 撞上身份档案的出口唯一性）。
 func EgressKey(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
 	return strings.ToLower(Label(raw))
 }
 
