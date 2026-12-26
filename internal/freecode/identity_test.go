@@ -188,3 +188,17 @@ func TestClientIdentityPerAccount(t *testing.T) {
 		t.Fatal("同一账号的设备指纹必须稳定")
 	}
 }
+
+// 虚拟接口（容器/隧道）不能进指纹快照：它们随容器启停变化，会让同一台机频繁变成新设备。
+func TestVirtualInterfacesExcluded(t *testing.T) {
+	for _, name := range []string{"veth1a2b3c", "docker0", "br-76765448bd6b", "virbr0", "tailscale0", "tun0", "wg0", "cni0"} {
+		if !isVirtualInterface(name) {
+			t.Fatalf("%s 应判为虚拟接口", name)
+		}
+	}
+	for _, name := range []string{"eth0", "enp3s0", "wlan0", "eno1", "en0"} {
+		if isVirtualInterface(name) {
+			t.Fatalf("%s 不应判为虚拟接口", name)
+		}
+	}
+}

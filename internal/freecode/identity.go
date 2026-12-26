@@ -257,12 +257,14 @@ func hardwareSnapshot() machineSnapshot {
 	macs := make([]string, 0, 4)
 	count := 0
 	for _, iface := range ifaces {
-		if iface.internal {
+		if iface.internal || isVirtualInterface(iface.name) {
 			continue
 		}
 		count++
+		// 很多容器/虚拟机网卡的 MAC 是 00:00:00:00:00:00 或 ff:ff:ff:ff:ff:ff，
+		// 且 veth 对端 ID 会随每次容器重启变化；只收正常的单播 MAC。
 		for _, m := range iface.macs {
-			if validMAC(m) {
+			if validMAC(m) && !strings.HasPrefix(m, "ff:") && !strings.HasPrefix(m, "02:") {
 				macs = append(macs, strings.ToLower(m))
 			}
 		}

@@ -224,8 +224,27 @@ func fakeSOCKS5Proxy(t *testing.T, reply byte) string {
 					return
 				}
 				_, _ = c.Write([]byte{0x05, 0x00})
-				// 读 CONNECT 请求的前 4 字节 + 至少一字节地址
-				if _, err := io.ReadFull(c, make([]byte, 5)); err != nil {
+				// 读 CONNECT 请求：VER(1) CMD(1) RSV(1) ATYP(1) + 地址长度 + 地址 + 端口(2)
+				var connectHead [4]byte
+				if _, err := io.ReadFull(c, connectHead[:]); err != nil {
+					return
+				}
+				var addrLen int
+				switch connectHead[3] {
+				case 0x01:
+					addrLen = 4
+				case 0x04:
+					addrLen = 16
+				case 0x03:
+					var l [1]byte
+					if _, err := io.ReadFull(c, l[:]); err != nil {
+						return
+					}
+					addrLen = int(l[0])
+				default:
+					return
+				}
+				if _, err := io.ReadFull(c, make([]byte, addrLen+2)); err != nil {
 					return
 				}
 				_, _ = c.Write([]byte{0x05, reply, 0x00, 0x01, 127, 0, 0, 1, 0x22, 0xb8})
