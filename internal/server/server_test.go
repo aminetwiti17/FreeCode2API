@@ -1113,7 +1113,7 @@ func TestRebindOffDeadExit(t *testing.T) {
 	}
 	h.srv.proxies.report(proxyA, errors.New("上游请求: HTTP 403 (vpn_blocked)"))
 
-	if !h.srv.proxies.rebindOffDeadExit(h.store, accounts[0].ID) {
+	if !h.srv.rebindOffDeadExit(accounts[0].ID) {
 		t.Fatal("绑在死出口上的账号应被换出口")
 	}
 	got, _ := h.store.Account(accounts[0].ID)
@@ -1121,7 +1121,7 @@ func TestRebindOffDeadExit(t *testing.T) {
 		t.Fatalf("应换到空位 %q，实际 %q", proxyC, got.Proxy)
 	}
 	// 非死出口上的账号不该被换。
-	if h.srv.proxies.rebindOffDeadExit(h.store, accounts[1].ID) {
+	if h.srv.rebindOffDeadExit(accounts[1].ID) {
 		t.Fatal("健康出口上的账号不应被换出口")
 	}
 }
@@ -1146,5 +1146,72 @@ func TestDeadExitRebindsAccountOnStartup(t *testing.T) {
 	got, _ := h.store.Account(acct.ID)
 	if got.Proxy != proxyB {
 		t.Fatalf("重启后账号应已换到 %q，实际 %q", proxyB, got.Proxy)
+	}
+}
+
+// 身份档案：换一代身份 = 新指纹 + 新安装号，整份头都跟着变；
+// 绑了档案的账号不能静默改出口；指纹与档案不一致时报漂移。
+func TestIdentityProfileBinding(t *testing.T) {
+	proxyA, _ := newRecordingProxy(t)
+	proxyB, _ := newRecordingProxy(t)
+	t.Setenv("FREECODE2API_PROXIES", proxyA+"\n"+proxyB)
+	h := newHarness(t, 1)
+	acct := h.store.Accounts()[0]
+
+	rot := func() map[string]any {
+		resp := h.do(t, http.MethodPost, "/api/accounts/"+acct.ID+"/rotate-identity", "")
+		defer resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatalf("换身份应 200，得到 %d: %s", resp.StatusCode, readBody(t, resp))
+		}
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return out
+	}
+	first := rot()
+	p1, _ := h.store.Account(acct.ID)
+	if p1.Profile == nil || p1.Profile.Epoch != 1 {
+		t.Fatalf("档案未建立: %+v", p1)
+	}
+
+	// 发一次请求：安装号与设备指纹都必须来自档案（不是主机的）。
+	resp := h.do(t, http.MethodPost, "/v1/chat/completions",
+		`{"model":"free","messages":[{"role":"user","content":"hi"}]}`)
+	resp.Body.Close()
+	h.upstream.mu.Lock()
+	hdrs := h.upstream.lastHeaders
+	h.upstream.mu.Unlock()
+	if got := hdrs.Get("x-freecode-installation"); got != p1.Profile.InstallID {
+		t.Fatalf("安装号应来自档案 %q，实际 %q", p1.Profile.InstallID, got)
+	}
+	if hdrs.Get("x-freecode-machine-identity") == "" {
+		t.Fatal("缺 x-freecode-machine-identity")
+	}
+
+	// 绑了档案的账号不能静默改出口。
+	bad := h.do(t, http.MethodPatch, "/api/accounts/"+acct.ID, `{"proxy":"`+proxy.Label(proxyB)+`"}`)
+	bad.Body.Close()
+	if bad.StatusCode != http.StatusBadRequest {
+		t.Fatalf("改出口应被拒（identity_bound），得到 %d", bad.StatusCode)
+	}
+
+	// 再换一代：epoch 递增，指纹/安装号都变。
+	second := rot()
+	p2, _ := h.store.Account(acct.ID)
+	if p2.Profile.Epoch != 2 || p2.Profile.DeviceSalt == p1.Profile.DeviceSalt {
+		t.Fatalf("epoch/盐未变: %+v", p2.Profile)
+	}
+	if first["fingerprint"] == second["fingerprint"] || first["installId"] == second["installId"] {
+		t.Fatalf("换身份后指纹与安装号应变化: %v / %v", first, second)
+	}
+
+	// 指纹被改过（环境漂移/人工篡改）→ 漂移告警。
+	tampered := *p2.Profile
+	tampered.Fingerprint = strings.Repeat("b", 43)
+	if err := h.store.SetProfile(acct.ID, &tampered); err != nil {
+		t.Fatalf("写档案失败: %v", err)
+	}
+	if drift := h.srv.identityDrift(); drift[acct.ID] == "" {
+		t.Fatalf("指纹不一致应报漂移: %v", drift)
 	}
 }

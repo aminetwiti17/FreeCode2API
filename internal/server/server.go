@@ -67,13 +67,13 @@ func New(cfg Config) *Server {
 		}
 		return s.proxies.clientFor(acct.Proxy)
 	}
-	// 按账号派生设备指纹：配了 DeviceSalt 的账号在上游是一台独立设备。
-	s.Client.SaltFor = func(accountID string) string {
+	// 按账号的身份档案：有档案的账号在上游是一台独立设备（指纹/安装号/标签都来自档案）。
+	s.Client.ProfileFor = func(accountID string) *freecode.Profile {
 		acct, ok := s.Store.Account(accountID)
 		if !ok {
-			return ""
+			return nil
 		}
-		return acct.DeviceSalt
+		return acct.Profile
 	}
 	// 已判定为死出口的代理（vpn_blocked 类）重启后继续不分配：先回灌到健康台账，
 	// 后面的 assignMissing / rebind 才会跳过它们。
@@ -83,7 +83,7 @@ func New(cfg Config) *Server {
 	}
 	if s.proxies.configured() {
 		log.Printf("代理池已配置：%d 条出口（按账号绑定，未绑定的走默认出口）", s.proxies.pool.Len())
-		if n := s.proxies.assignMissing(s.Store, false); n > 0 {
+		if n := s.assignMissing(false); n > 0 {
 			log.Printf("为 %d 个存量账号分配了出口", n)
 		}
 	}
@@ -91,13 +91,19 @@ func New(cfg Config) *Server {
 	if len(retired) > 0 {
 		n := 0
 		for _, a := range s.Store.Accounts() {
-			if s.proxies.rebindOffDeadExit(s.Store, a.ID) {
+			if s.rebindOffDeadExit(a.ID) {
 				n++
 			}
 		}
 		if n > 0 {
 			log.Printf("为 %d 个绑在死出口上的账号换了出口", n)
 			s.proxies.prune(s.Store.Accounts())
+		}
+	}
+	// 身份档案漂移：启动时用档案重建指纹比对，不一致就告警（只告，不自动改）。
+	if drift := s.identityDrift(); len(drift) > 0 {
+		for id, msg := range drift {
+			log.Printf("⚠ 身份漂移 %s: %s", id, msg)
 		}
 	}
 	s.Client.OnRefresh = func(accountID, refreshToken, _ string, _ time.Time) {
@@ -225,7 +231,7 @@ func (s *Server) upstreamCall(fn func(acct *store.Account) (*http.Response, erro
 				// IP 死刑落盘：出口健康台账是进程内的，重启也不会再把这条出口分出去。
 				_ = s.Store.RetireExit(proxy.EgressKey(acct.Proxy))
 				// 顺手把绑在这条死出口上的账号换到可用出口。
-				if s.proxies.rebindOffDeadExit(s.Store, acct.ID) {
+				if s.rebindOffDeadExit(acct.ID) {
 					s.proxies.prune(s.Store.Accounts())
 				}
 			}

@@ -53,6 +53,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"keys":            len(s.Store.Keys()),
 		// clientUpdateRequired = 上游回过 409 client_update_required，该升客户端版本号了。
 		"clientUpdateRequired": s.clientOutdated.Load(),
+		"identityDrift":        s.identityDrift(),
 	})
 }
 
@@ -66,6 +67,7 @@ func modelsFetchedAt(cache *store.ModelsCache) int64 {
 // accountViews 给控制台用的账号视图（含号池运行时状态）。
 func (s *Server) accountViews() []map[string]any {
 	accounts := s.Store.Accounts()
+	drift := s.identityDrift()
 	out := make([]map[string]any, 0, len(accounts))
 	for _, a := range accounts {
 		cooldownUntil, reason := s.Pool.Status(a.ID)
@@ -81,7 +83,8 @@ func (s *Server) accountViews() []map[string]any {
 			"lastUsedAt":  a.LastUsedAt,
 			"reason":      reason,
 			"proxy":       proxy.Label(a.Proxy),
-			"deviceSalt":  a.DeviceSalt != "",
+			"deviceSalt":  a.Profile != nil,
+			"identity":    identityView(a, drift),
 		}
 		if !cooldownUntil.IsZero() && cooldownUntil.After(time.Now()) {
 			view["cooldownUntil"] = cooldownUntil.Unix()
@@ -107,6 +110,10 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIErr(w, http.StatusBadRequest, "缺少账号 ID", "invalid_request_error")
 		return
 	}
+	if strings.HasSuffix(id, "/rotate-identity") {
+		s.handleIdentityRotate(w, r, strings.TrimSuffix(id, "/rotate-identity"))
+		return
+	}
 	switch r.Method {
 	case http.MethodDelete:
 		found, err := s.Store.DeleteAccount(id)
@@ -122,10 +129,11 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"deleted": id})
 	case http.MethodPatch:
 		var body struct {
-			Disabled   *bool   `json:"disabled"`
-			Unblock    bool    `json:"unblock"`
-			Proxy      *string `json:"proxy"`
-			DeviceSalt *string `json:"deviceSalt"`
+			Disabled       *bool   `json:"disabled"`
+			Unblock        bool    `json:"unblock"`
+			Proxy          *string `json:"proxy"`
+			RotateIdentity bool    `json:"rotateIdentity"`
+			ClearIdentity  bool    `json:"clearIdentity"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeOpenAIErr(w, http.StatusBadRequest, "请求体解析失败", "invalid_request_error")
@@ -137,14 +145,35 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		var deviceSalt string
-		if body.DeviceSalt != nil {
-			deviceSalt = strings.TrimSpace(*body.DeviceSalt)
-			if deviceSalt == "random" {
-				deviceSalt = randomID(32)
+		acct, ok := s.Store.Account(id)
+		if !ok {
+			writeOpenAIErr(w, http.StatusNotFound, "账号不存在", "not_found")
+			return
+		}
+		// 强绑定：账号有身份档案时出口不能静默改（换出口 = 换一代身份）。
+		if body.Proxy != nil && acct.Profile != nil && acct.Profile.ExitKey != "" {
+			np := strings.TrimSpace(*body.Proxy)
+			if np == "" || proxy.EgressKey(np) != acct.Profile.ExitKey {
+				writeOpenAIErr(w, http.StatusBadRequest,
+					"账号绑定了身份档案，换出口请用 POST /api/accounts/{id}/rotate-identity（或 rotateIdentity）", "identity_bound")
+				return
 			}
-			if deviceSalt != "" && !validDeviceSalt(deviceSalt) {
-				writeOpenAIErr(w, http.StatusBadRequest, "deviceSalt 需为 8–64 位 hex，或 \"random\"、空串", "invalid_request_error")
+		}
+		if body.RotateIdentity {
+			entry := ""
+			if body.Proxy != nil {
+				entry = strings.TrimSpace(*body.Proxy)
+			}
+			if _, err := s.rotateIdentity(acct, entry, freecode.ProfileReasonManual); err != nil {
+				writeOpenAIErr(w, http.StatusConflict, err.Error(), "identity_conflict")
+				return
+			}
+			s.proxies.prune(s.Store.Accounts())
+			// 其余字段（启停/解封）还能继续改，所以不直接返回。
+		}
+		if body.ClearIdentity {
+			if err := s.Store.ClearProfile(id); err != nil {
+				writeOpenAIErr(w, http.StatusNotFound, err.Error(), "not_found")
 				return
 			}
 		}
@@ -154,12 +183,8 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request) {
 				a.Disabled = *body.Disabled
 				changed = true
 			}
-			if body.Proxy != nil && a.Proxy != strings.TrimSpace(*body.Proxy) {
+			if body.Proxy != nil && !body.RotateIdentity && a.Proxy != strings.TrimSpace(*body.Proxy) {
 				a.Proxy = strings.TrimSpace(*body.Proxy)
-				changed = true
-			}
-			if body.DeviceSalt != nil && a.DeviceSalt != deviceSalt {
-				a.DeviceSalt = deviceSalt
 				changed = true
 			}
 			if body.Unblock && (a.Blocked || a.BlockReason != "") {
@@ -483,18 +508,6 @@ func jsonDecodeBody(r *http.Request, v any) error {
 		return nil
 	}
 	return json.Unmarshal(raw, v)
-}
-
-func validDeviceSalt(v string) bool {
-	if len(v) < 8 || len(v) > 64 {
-		return false
-	}
-	for _, c := range v {
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return false
-		}
-	}
-	return true
 }
 
 func randomID(n int) string {

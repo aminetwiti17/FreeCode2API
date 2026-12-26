@@ -9,12 +9,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
 	"time"
 
 	"freecode2api/internal/freecode"
+	"freecode2api/internal/proxy"
 )
 
 // Account 是一个上游账号。
@@ -27,9 +29,15 @@ type Account struct {
 	DpopJWK      *freecode.JWK `json:"dpopJwk"`
 	Proxy        string        `json:"proxy,omitempty"`
 
-	// DeviceSalt 非空时该账号用派生出来的独立设备指纹（上游按设备限流），
-	// 空 = 用主机指纹。按账号持久化：同一账号重启后要是同一台设备。
+	// DeviceSalt 是旧字段（v1.4 及以前），Open 时迁入 Profile 并清空。
 	DeviceSalt string `json:"deviceSalt,omitempty"`
+
+	// Profile 是该账号的完整设备身份（账号 × 出口 × 设备强绑定），nil 表示用主机身份。
+	// 四唯一：ExitKey / InstallID / DeviceSalt / Fingerprint 各自全池唯一（SetProfile 强制）。
+	Profile *freecode.Profile `json:"profile,omitempty"`
+
+	// ProfileHistory 是历史 epoch（审计：谁、何时、为何换的身份），只增不减。
+	ProfileHistory []freecode.Profile `json:"profileHistory,omitempty"`
 
 	Disabled    bool   `json:"disabled,omitempty"`
 	Blocked     bool   `json:"blocked,omitempty"`
@@ -95,7 +103,34 @@ func Open(path string) (*Store, error) {
 	if s.data.Version == 0 {
 		s.data.Version = 1
 	}
+	if s.migrateLocked() {
+		return s, s.saveLocked()
+	}
 	return s, nil
+}
+
+// migrateLocked 把旧字段（DeviceSalt）迁入 Profile。
+func (s *Store) migrateLocked() bool {
+	changed := false
+	for _, a := range s.data.Accounts {
+		if a.Profile != nil || a.DeviceSalt == "" {
+			continue
+		}
+		p := &freecode.Profile{
+			Epoch:      1,
+			DeviceSalt: a.DeviceSalt,
+			InstallID:  freecode.InstallIDForSalt(a.DeviceSalt),
+			Reason:     freecode.ProfileReasonMigrated,
+			CreatedAt:  time.Now().Unix(),
+		}
+		if id, err := freecode.IdentityForProfile(p); err == nil {
+			p.Fingerprint = id.Fingerprint
+		}
+		a.Profile = p
+		a.DeviceSalt = ""
+		changed = true
+	}
+	return changed
 }
 
 // Path 返回状态文件路径。
@@ -188,6 +223,73 @@ func (s *Store) DeleteAccount(id string) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// SetProfileAndProxy 原子地设置身份档案与出口（proxyRaw 为 nil 表示不改出口）。
+//
+// 唯一性是反关联的基础：两个账号共用同一个出口、同一个安装号或同一台“设备”，
+// 上游一眼就能把它们归并到一个人身上。冲突直接报错，不静默。
+func (s *Store) SetProfileAndProxy(id string, p *freecode.Profile, proxyRaw *string) error {
+	if p == nil {
+		return errors.New("身份档案不能为空")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if proxyRaw != nil && p.ExitKey != "" && proxy.EgressKey(*proxyRaw) != p.ExitKey {
+		return fmt.Errorf("档案出口 %q 与账号出口 %q 不一致", p.ExitKey, proxy.EgressKey(*proxyRaw))
+	}
+	for _, a := range s.data.Accounts {
+		if a.ID == id || a.Profile == nil {
+			continue
+		}
+		switch {
+		case p.ExitKey != "" && a.Profile.ExitKey == p.ExitKey:
+			return fmt.Errorf("出口 %q 已绑定账号 %s", p.ExitKey, a.ID)
+		case p.InstallID != "" && a.Profile.InstallID == p.InstallID:
+			return fmt.Errorf("安装号与账号 %s 冲突", a.ID)
+		case p.DeviceSalt != "" && a.Profile.DeviceSalt == p.DeviceSalt:
+			return fmt.Errorf("设备盐与账号 %s 冲突", a.ID)
+		case p.Fingerprint != "" && a.Profile.Fingerprint == p.Fingerprint:
+			return fmt.Errorf("设备指纹与账号 %s 冲突", a.ID)
+		}
+	}
+	for _, a := range s.data.Accounts {
+		if a.ID != id {
+			continue
+		}
+		if a.Profile != nil {
+			a.ProfileHistory = append(a.ProfileHistory, *a.Profile)
+		}
+		a.Profile = p
+		a.DeviceSalt = ""
+		if proxyRaw != nil {
+			a.Proxy = *proxyRaw
+		}
+		return s.saveLocked()
+	}
+	return errors.New("账号不存在")
+}
+
+// SetProfile 只设身份档案，不改出口。
+func (s *Store) SetProfile(id string, p *freecode.Profile) error {
+	return s.SetProfileAndProxy(id, p, nil)
+}
+
+// ClearProfile 删掉身份档案（回到主机身份），历史 epoch 保留。
+func (s *Store) ClearProfile(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, a := range s.data.Accounts {
+		if a.ID != id {
+			continue
+		}
+		if a.Profile != nil {
+			a.ProfileHistory = append(a.ProfileHistory, *a.Profile)
+			a.Profile = nil
+		}
+		return s.saveLocked()
+	}
+	return errors.New("账号不存在")
 }
 
 // --- 下游密钥 ---

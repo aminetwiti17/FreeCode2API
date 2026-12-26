@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"freecode2api/internal/freecode"
 	"freecode2api/internal/proxy"
 	"freecode2api/internal/store"
 )
@@ -252,37 +253,21 @@ func (m *proxyManager) checkAll(ctx context.Context, accounts []store.Account, f
 	return rows
 }
 
-// setAccountProxy 把账号换绑到另一条出口（返回是否真的改了）。
-func (m *proxyManager) setAccountProxy(st *store.Store, accountID, entry string) bool {
-	changed := false
-	if err := st.UpdateAccount(accountID, func(a *store.Account) bool {
-		if a.Proxy == entry {
-			return false
-		}
-		a.Proxy = entry
-		changed = true
-		return true
-	}); err != nil {
-		return false
-	}
-	return changed
-}
-
-// rebindOffDeadExit 把绑在死出口上的账号换一条可用出口（返回是否换过）。
+// pickReplacementExit 给绑在失败出口上的账号挑一条新出口（"" = 找不到）。
 //
 // 优先换到没被其他账号占用的出口（一条 IP 对一个账号），没有空位就退回任意非死出口；
-// 全是死出口时不动（宁可留着，不把账号绑到另一条同样会 403 的出口上）。
-func (m *proxyManager) rebindOffDeadExit(st *store.Store, accountID string) bool {
+// 全是死出口时返回空串（宁可不换，也不把账号绑到另一条同样会 403 的出口上）。
+func (m *proxyManager) pickReplacementExit(st *store.Store, accountID string) string {
 	if !m.configured() {
-		return false
+		return ""
 	}
 	acct, ok := st.Account(accountID)
 	if !ok || acct.Proxy == "" {
-		return false
+		return ""
 	}
 	deadKey := proxy.EgressKey(acct.Proxy)
 	if m.health.Fails(deadKey) == 0 {
-		return false
+		return ""
 	}
 	bound := map[string]bool{}
 	for _, a := range st.Accounts() {
@@ -298,41 +283,34 @@ func (m *proxyManager) rebindOffDeadExit(st *store.Store, accountID string) bool
 			continue
 		}
 		if !bound[key] {
-			return m.setAccountProxy(st, accountID, entry)
+			return entry
 		}
 		if fallback == "" {
 			fallback = entry
 		}
 	}
-	if fallback == "" {
-		return false
-	}
-	return m.setAccountProxy(st, accountID, fallback)
+	return fallback
 }
 
 // assignMissing 给还没有绑定出口的账号按池轮询分配（半径 = 池长度）。
-func (m *proxyManager) assignMissing(st *store.Store, override bool) int {
-	if !m.configured() {
+func (s *Server) assignMissing(override bool) int {
+	if !s.proxies.configured() {
 		return 0
 	}
 	assigned := 0
-	for _, a := range st.Accounts() {
+	for _, a := range s.Store.Accounts() {
 		if a.Proxy != "" && !override {
 			continue
 		}
-		entry := m.pickExit()
+		entry := s.proxies.pickExit()
 		if entry == "" {
 			break
 		}
-		if err := st.UpdateAccount(a.ID, func(acc *store.Account) bool {
-			if acc.Proxy == entry {
-				return false
-			}
-			acc.Proxy = entry
-			return true
-		}); err == nil {
-			assigned++
+		if err := s.bindExit(a, entry, freecode.ProfileReasonInit); err != nil {
+			logServerError("分配出口失败: " + err.Error())
+			continue
 		}
+		assigned++
 	}
 	return assigned
 }
@@ -376,7 +354,7 @@ func (s *Server) handleProxyAssign(w http.ResponseWriter, r *http.Request) {
 		Override bool `json:"override"`
 	}
 	_ = jsonDecodeBody(r, &body)
-	assigned := s.proxies.assignMissing(s.Store, body.Override)
+	assigned := s.assignMissing(body.Override)
 	s.proxies.prune(s.Store.Accounts())
 	writeJSON(w, http.StatusOK, map[string]any{"assigned": assigned, "accounts": s.accountViews()})
 }

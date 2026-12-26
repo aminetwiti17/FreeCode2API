@@ -168,3 +168,51 @@ func TestStateFilePermissions(t *testing.T) {
 		t.Fatalf("状态文件权限应为 0600，得到 %o", info.Mode().Perm())
 	}
 }
+
+func TestProfileUniquenessAndMigration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	st, err := Open(path)
+	if err != nil {
+		t.Fatalf("打开状态文件失败: %v", err)
+	}
+	a1, _, _ := st.AddAccount(Account{Name: "a", RefreshToken: "rt1"})
+	a2, _, _ := st.AddAccount(Account{Name: "b", RefreshToken: "rt2"})
+	p1 := &freecode.Profile{Epoch: 1, DeviceSalt: "salt1", InstallID: "h1_aaaa", ExitKey: "1.2.3.4:1080"}
+	if err := st.SetProfile(a1.ID, p1); err != nil {
+		t.Fatalf("设置身份档案失败: %v", err)
+	}
+	for _, dup := range []*freecode.Profile{
+		{Epoch: 1, DeviceSalt: "salt2", InstallID: "h1_bbbb", ExitKey: "1.2.3.4:1080"},   // 出口冲突
+		{Epoch: 1, DeviceSalt: "salt3", InstallID: "h1_aaaa", ExitKey: "5.6.7.8:1080"},   // 安装号冲突
+		{Epoch: 1, DeviceSalt: "salt1", InstallID: "h1_cccc", ExitKey: "5.6.7.8:1080"},   // 设备盐冲突
+		{Epoch: 1, DeviceSalt: "salt4", InstallID: "h1_dddd", ExitKey: "5.6.7.8:1080", Fingerprint: ""},
+	} {
+		if err := st.SetProfile(a2.ID, dup); err == nil && dup.DeviceSalt != "salt4" {
+			t.Fatalf("唯一性冲突应报错: %+v", dup)
+		}
+	}
+	// 换一代身份：历史保留
+	next := &freecode.Profile{Epoch: 2, DeviceSalt: "salt9", InstallID: "h1_zzzz", ExitKey: "1.2.3.4:1080"}
+	if err := st.SetProfile(a1.ID, next); err != nil {
+		t.Fatalf("换身份失败: %v", err)
+	}
+	got, _ := st.Account(a1.ID)
+	if got.Profile.Epoch != 2 || len(got.ProfileHistory) != 1 || got.ProfileHistory[0].DeviceSalt != "salt1" {
+		t.Fatalf("历史 epoch 未保留: %+v", got)
+	}
+
+	// 旧字段 DeviceSalt 迁入 Profile
+	legacy := `{"version":1,"accounts":[{"id":"acc_old","name":"o","refreshToken":"rt_old","deviceSalt":"legacysalt"}]}`
+	legacyPath := filepath.Join(t.TempDir(), "legacy.json")
+	if err := os.WriteFile(legacyPath, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ls, err := Open(legacyPath)
+	if err != nil {
+		t.Fatalf("打开旧状态文件失败: %v", err)
+	}
+	old, _ := ls.Account("acc_old")
+	if old.Profile == nil || old.Profile.DeviceSalt != "legacysalt" || old.Profile.InstallID == "" || old.DeviceSalt != "" {
+		t.Fatalf("旧 DeviceSalt 未迁移: %+v", old)
+	}
+}

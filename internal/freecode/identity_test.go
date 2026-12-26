@@ -168,11 +168,11 @@ func TestDeriveSnapshotPerAccountSalt(t *testing.T) {
 func TestClientIdentityPerAccount(t *testing.T) {
 	c := &Client{
 		Identity: computeIdentity(sampleSnapshot()),
-		SaltFor: func(accountID string) string {
+		ProfileFor: func(accountID string) *Profile {
 			if accountID == "acc_a" {
-				return "aaaa1111111111111111111111111111"
+				return &Profile{Epoch: 1, DeviceSalt: "aaaa1111111111111111111111111111"}
 			}
-			return ""
+			return nil
 		},
 	}
 	salted := c.clientHeaders("acc_a")[headerMachineIdentity]

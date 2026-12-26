@@ -83,9 +83,9 @@ type Client struct {
 	// 号池按账号绑代理，代理池在 server 层。
 	HTTPFor func(accountID string) *http.Client
 
-	// SaltFor 返回账号的设备盐：非空时该账号用派生出来的独立设备指纹，
-	// 空串（或 nil）表示用主机指纹。由 server 层从 store 读取。
-	SaltFor func(accountID string) string
+	// ProfileFor 返回账号的身份档案：非 nil 时该账号用档案里的盐/安装号/标签，
+	// 上游看到的是一台独立设备；nil 表示用主机身份。由 server 层从 store 读取。
+	ProfileFor func(accountID string) *Profile
 
 	mu          sync.Mutex
 	tokens      map[string]*Token
@@ -147,28 +147,47 @@ func detectTimezone() string {
 
 // clientHeaders 是桌面端 freeCodeClientHeaders 的同款客户端标识头。
 //
-// accountID 非空且该账号配了设备盐时，x-freecode-machine-identity 用账号专属指纹
-// （上游按设备限流，共用主机指纹会让一个 429 打挂整池）。
+// accountID 带上身份档案时，整份设备信息（指纹 / 安装号 / 时区 / 平台标签）
+// 都来自档案 —— 同一个安装号配多台“设备”比不伪装更显眼。
 func (c *Client) clientHeaders(accountID string) map[string]string {
+	p := c.profileFor(accountID)
+	platform, arch, label, tz, install := c.Platform, c.Arch, c.DeviceLabel, c.Timezone, c.InstallID
+	if p != nil {
+		if p.Platform != "" {
+			platform = p.Platform
+		}
+		if p.Arch != "" {
+			arch = p.Arch
+		}
+		if p.DeviceLabel != "" {
+			label = p.DeviceLabel
+		}
+		if p.Timezone != "" {
+			tz = p.Timezone
+		}
+		if p.InstallID != "" {
+			install = p.InstallID
+		}
+	}
 	h := map[string]string{
 		"user-agent":  "FreeCode/" + c.Version,
 		headerVersion: c.Version,
 		"accept":      "application/json",
 	}
-	if c.Platform != "" {
-		h["x-freecode-platform"] = c.Platform
+	if platform != "" {
+		h["x-freecode-platform"] = platform
 	}
-	if c.Arch != "" {
-		h["x-freecode-architecture"] = c.Arch
+	if arch != "" {
+		h["x-freecode-architecture"] = arch
 	}
-	if c.DeviceLabel != "" {
-		h["x-freecode-device-label"] = c.DeviceLabel
+	if label != "" {
+		h["x-freecode-device-label"] = label
 	}
-	if c.Timezone != "" {
-		h["x-freecode-timezone"] = c.Timezone
+	if tz != "" {
+		h["x-freecode-timezone"] = tz
 	}
-	if c.InstallID != "" {
-		h[headerInstallation] = c.InstallID
+	if install != "" {
+		h[headerInstallation] = install
 	}
 	if id := c.identityFor(accountID); id != nil {
 		if enc, err := id.Encoded(); err == nil {
@@ -178,23 +197,32 @@ func (c *Client) clientHeaders(accountID string) map[string]string {
 	return h
 }
 
+// profileFor 返回该账号的身份档案（无档案 / 没配回调时为 nil）。
+func (c *Client) profileFor(accountID string) *Profile {
+	if c.ProfileFor == nil || accountID == "" {
+		return nil
+	}
+	p := c.ProfileFor(accountID)
+	if p == nil || p.DeviceSalt == "" {
+		return nil
+	}
+	return p
+}
+
 // identityFor 返回该账号应使用的设备指纹（带缓存）。
 func (c *Client) identityFor(accountID string) *Identity {
-	salt := ""
-	if c.SaltFor != nil && accountID != "" {
-		salt = c.SaltFor(accountID)
-	}
-	if salt == "" {
+	p := c.profileFor(accountID)
+	if p == nil {
 		return c.Identity
 	}
-	key := accountID + "\x00" + salt
+	key := accountID + "\x00" + p.DeviceSalt
 	c.mu.Lock()
 	if id := c.identities[key]; id != nil {
 		c.mu.Unlock()
 		return id
 	}
 	c.mu.Unlock()
-	id, err := DetectIdentityFor(salt)
+	id, err := DetectIdentityFor(p.DeviceSalt)
 	if err != nil || id == nil {
 		return c.Identity
 	}
