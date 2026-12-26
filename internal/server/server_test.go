@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"freecode2api/internal/freecode"
 	"freecode2api/internal/proxy"
@@ -1486,6 +1487,24 @@ func TestRotateIdentityWithoutProxyMultipleAccounts(t *testing.T) {
 		got, _ := h.store.Account(a.ID)
 		if got.Profile == nil || got.Profile.ExitKey != "" {
 			t.Fatalf("无出口账号的档案 ExitKey 应为空: %+v", got.Profile)
+		}
+	}
+}
+
+// 当日额度用尽（429 model_user_daily_budget_exhausted）要冷却到重置时间，不是 45s。
+func TestDailyBudgetCooldownParsing(t *testing.T) {
+	cases := []struct {
+		msg  string
+		want time.Duration
+	}{
+		{"You've used your daily allowance. It resets in 9h 26m.", 9*time.Hour + 27*time.Minute},
+		{"resets in 30m", 31 * time.Minute},
+		{"resets in 2h", 2*time.Hour + time.Minute},
+		{"no time here", time.Hour},
+	}
+	for _, c := range cases {
+		if got := dailyBudgetCooldown(c.msg); got != c.want {
+			t.Fatalf("dailyBudgetCooldown(%q) = %v, want %v", c.msg, got, c.want)
 		}
 	}
 }

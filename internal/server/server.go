@@ -7,6 +7,8 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -327,7 +329,10 @@ func (s *Server) upstreamCall(conv *conversation, fn func(acct *store.Account) (
 			})
 		case httpErr.Retryable():
 			cooldown := httpErr.RetryAfter
-			if cooldown <= 0 {
+			if httpErr.Code == "model_user_daily_budget_exhausted" {
+				// 当日额度用尽（"resets in 9h 26m"）：冷却到重置以后再试，别每 45s 撞一次。
+				cooldown = dailyBudgetCooldown(httpErr.Message)
+			} else if cooldown <= 0 {
 				cooldown = 45 * time.Second
 			}
 			s.Pool.Cooldown(acct.ID, cooldown, httpErr.Error())
@@ -388,6 +393,22 @@ func isExitLevelForbidden(e *freecode.HTTPError) bool {
 	}
 	// 未知 403：先按出口问题处理（宁可换出口，也不误封可用账号）。
 	return e.Code != "social_login_required"
+}
+
+// dailyBudgetCooldown 从上游的 "resets in 9h 26m" 文案里解析冷却时长，兜底 1 小时。
+func dailyBudgetCooldown(msg string) time.Duration {
+	re := regexp.MustCompile(`(?i)resets? in\s+(?:(\d+)h)?\s*(?:(\d+)m)?`)
+	m := re.FindStringSubmatch(msg)
+	if m == nil {
+		return time.Hour
+	}
+	h, _ := strconv.Atoi(m[1])
+	min, _ := strconv.Atoi(m[2])
+	d := time.Duration(h)*time.Hour + time.Duration(min)*time.Minute
+	if d <= 0 {
+		return time.Hour
+	}
+	return d + time.Minute
 }
 
 // isDeadExit 判定 403 是不是「这条出口 IP 不能用了」，这类要落盘、不再分给新账号。
