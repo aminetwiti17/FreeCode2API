@@ -14,22 +14,56 @@ var latencyBuckets = []float64{0.1, 0.25, 0.5, 1, 2, 5, 10, 30, 60, 120}
 // metrics 是进程内指标，喂 /metrics（Prometheus 文本格式，零依赖）。
 type metrics struct {
 	mu       sync.Mutex
+	started  time.Time
 	requests map[string]int64 // "path|status" → 次数
 	codes    map[string]int64 // 上游错误码 → 次数
 	tokensIn map[string]int64 // 模型 → prompt tokens
 	tokOut   map[string]int64 // 模型 → completion tokens
 	byAcct   map[string]int64 // 账号 → 上游调用次数
 	lat      map[string][]int64
+
+	// 面板统计用（/api/stats）：总量 / 按模型 / 按账号 / 按路径 / 24 小时分桶。
+	totalReq      int64
+	totalErr      int64
+	totalIn       int64
+	totalOut      int64
+	totalDuration int64
+	byModel       map[string]*usageStat
+	acctDetail    map[string]*usageStat
+	byPath        map[string]*usageStat
+	hourly        [24]*hourBucket
+}
+
+// usageStat 是一个维度的用量汇总。
+type usageStat struct {
+	Requests   int64 `json:"requests"`
+	Errors     int64 `json:"errors"`
+	Prompt     int64 `json:"promptTokens"`
+	Completion int64 `json:"completionTokens"`
+	DurationMs int64 `json:"durationMs"`
+}
+
+// hourBucket 是 24 小时里某个小时的用量桶。
+type hourBucket struct {
+	Hour       int64 `json:"hour"`
+	Requests   int64 `json:"requests"`
+	Errors     int64 `json:"errors"`
+	Prompt     int64 `json:"promptTokens"`
+	Completion int64 `json:"completionTokens"`
 }
 
 func newMetrics() *metrics {
 	return &metrics{
-		requests: map[string]int64{},
-		codes:    map[string]int64{},
-		tokensIn: map[string]int64{},
-		tokOut:   map[string]int64{},
-		byAcct:   map[string]int64{},
-		lat:      map[string][]int64{},
+		started:    time.Now(),
+		byModel:    map[string]*usageStat{},
+		acctDetail: map[string]*usageStat{},
+		byPath:     map[string]*usageStat{},
+		requests:   map[string]int64{},
+		codes:      map[string]int64{},
+		tokensIn:   map[string]int64{},
+		tokOut:     map[string]int64{},
+		byAcct:     map[string]int64{},
+		lat:        map[string][]int64{},
 	}
 }
 
@@ -57,6 +91,46 @@ func (m *metrics) observe(e LogEntry) {
 			buckets[i]++
 		}
 	}
+	bump := func(m2 map[string]*usageStat, key string) {
+		if key == "" {
+			return
+		}
+		st := m2[key]
+		if st == nil {
+			st = &usageStat{}
+			m2[key] = st
+		}
+		st.Requests++
+		if status >= 400 {
+			st.Errors++
+		}
+		st.Prompt += int64(e.PromptTokens)
+		st.Completion += int64(e.CompletionTokens)
+		st.DurationMs += e.DurationMs
+	}
+	bump(m.byModel, e.Model)
+	bump(m.acctDetail, e.Account)
+	bump(m.byPath, e.Path)
+	m.totalReq++
+	if status >= 400 {
+		m.totalErr++
+	}
+	m.totalIn += int64(e.PromptTokens)
+	m.totalOut += int64(e.CompletionTokens)
+	m.totalDuration += e.DurationMs
+	hour := time.Now().Truncate(time.Hour).Unix()
+	idx := int(hour/3600) % 24
+	b := m.hourly[idx]
+	if b == nil || b.Hour != hour {
+		b = &hourBucket{Hour: hour}
+		m.hourly[idx] = b
+	}
+	b.Requests++
+	if status >= 400 {
+		b.Errors++
+	}
+	b.Prompt += int64(e.PromptTokens)
+	b.Completion += int64(e.CompletionTokens)
 }
 
 func (m *metrics) noteCode(code string) {

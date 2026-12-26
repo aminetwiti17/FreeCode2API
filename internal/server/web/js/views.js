@@ -300,3 +300,98 @@ export function renderSettings(status, baseURL) {
     "  -H 'Content-Type: application/json' \\\n" +
     "  -d '{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}'";
 }
+
+// --- 用量统计 ---
+export function renderUsage(stats, accounts) {
+  const t = stats.totals || {};
+  const names = {};
+  (accounts || []).forEach((a) => { names[a.id] = a.name || a.email || a.id; });
+
+  const box = clear($("#usageKpis"));
+  const total = t.requests || 0;
+  const errRate = total ? ((t.errors || 0) / total * 100).toFixed(1) : "0.0";
+  const items = [
+    { k: "请求数", v: fmtNum(total), s: "启动以来" },
+    { k: "错误数", v: fmtNum(t.errors || 0), s: errRate + "% 失败" },
+    { k: "Prompt tokens", v: fmtNum(t.promptTokens || 0), s: "输入（含上游固定前置）" },
+    { k: "Completion tokens", v: fmtNum(t.completionTokens || 0), s: "输出" },
+    { k: "总 tokens", v: fmtNum(t.totalTokens || 0), s: "prompt + completion" },
+    { k: "平均耗时", v: fmtMs(t.avgDurationMs || 0), s: "全部请求" },
+    { k: "运行时长", v: fmtUptime(stats.uptime || 0), s: "统计窗口" },
+    { k: "聚合会话", v: fmtNum(stats.affinitySessions || 0), s: "会话亲和表" },
+  ];
+  items.forEach((it) => {
+    const card = mk("div", "kpi");
+    card.appendChild(mk("div", "k", it.k));
+    card.appendChild(mk("div", "v", it.v));
+    card.appendChild(mk("div", "k", it.s));
+    box.appendChild(card);
+  });
+
+  // 最近 24 小时柱状图（缺的小时补 0）
+  const hourly = stats.hourly || [];
+  const byHour = new Map(hourly.map((h) => [h.hour, h]));
+  const nowHour = Math.floor(Date.now() / 3600000) * 3600;
+  const slots = [];
+  for (let i = 23; i >= 0; i--) {
+    const hour = nowHour - i * 3600;
+    slots.push(byHour.get(hour) || { hour, requests: 0, errors: 0, promptTokens: 0, completionTokens: 0 });
+  }
+  const maxReq = Math.max(1, ...slots.map((s) => s.requests));
+  const bars = clear($("#usageBars"));
+  let total24 = 0;
+  slots.forEach((s) => {
+    total24 += s.requests;
+    const wrap = mk("div", "bar-slot");
+    const bar = mk("div", "bar");
+    bar.style.height = Math.round((s.requests / maxReq) * 100) + "%";
+    if (s.errors > 0) bar.classList.add("has-err");
+    const d = new Date(s.hour * 1000);
+    const label = String(d.getHours()).padStart(2, "0") + ":00";
+    bar.title = label + " · 请求 " + s.requests + " · prompt " + fmtNum(s.promptTokens)
+      + " · completion " + fmtNum(s.completionTokens) + (s.errors ? " · 错误 " + s.errors : "");
+    wrap.appendChild(bar);
+    wrap.appendChild(mk("div", "bar-label", label.slice(0, 2)));
+    bars.appendChild(wrap);
+  });
+  $("#usageHourMeta").textContent = "24h 共 " + fmtNum(total24) + " 次请求";
+
+  const modelBody = clear($("#usageModels"));
+  (stats.byModel || []).forEach((m) => {
+    const tr = mk("tr");
+    tr.append(
+      mk("td", "mono", m.key),
+      mk("td", "", fmtNum(m.requests)),
+      mk("td", m.errors ? "err" : "muted", fmtNum(m.errors)),
+      mk("td", "", fmtNum(m.promptTokens)),
+      mk("td", "", fmtNum(m.completionTokens)),
+      mk("td", "muted", fmtMs(m.avgDurationMs || 0)),
+    );
+    modelBody.appendChild(tr);
+  });
+  if (!(stats.byModel || []).length) {
+    const tr = mk("tr");
+    const td = mk("td", "muted", "还没有请求");
+    td.colSpan = 6;
+    tr.appendChild(td);
+    modelBody.appendChild(tr);
+  }
+
+  const bd = clear($("#usageBreakdown"));
+  const addRows = (dim, rows) => {
+    (rows || []).forEach((row) => {
+      const tr = mk("tr");
+      tr.append(
+        mk("td", "muted", dim),
+        mk("td", "mono", dim === "账号" ? (names[row.key] || row.key) : row.key),
+        mk("td", "", fmtNum(row.requests)),
+        mk("td", row.errors ? "err" : "muted", fmtNum(row.errors)),
+        mk("td", "", fmtNum(row.promptTokens)),
+        mk("td", "", fmtNum(row.completionTokens)),
+      );
+      bd.appendChild(tr);
+    });
+  };
+  addRows("账号", stats.byAccount);
+  addRows("端点", stats.byPath);
+}

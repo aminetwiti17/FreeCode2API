@@ -171,6 +171,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/proxies/assign", s.withAdminAuth(s.handleProxyAssign))
 	mux.HandleFunc("/api/proxies/check", s.withAdminAuth(s.handleProxyCheck))
 	mux.HandleFunc("/api/logs", s.withAdminAuth(s.handleLogs))
+	mux.HandleFunc("/api/stats", s.withAdminAuth(s.handleStats))
 	mux.HandleFunc("/api/session", s.handleSession)
 	mux.HandleFunc("/metrics", s.withAdminAuth(s.handleMetrics))
 	// 排空中的网关：停止接收新请求（已经在飞的流让它跑完）。

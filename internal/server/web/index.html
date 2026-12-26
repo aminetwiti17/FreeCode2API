@@ -42,6 +42,10 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6.5" cy="17.5" r="3.5"/><path d="M9 15 20 4"/><path d="M17 7l2.5 2.5"/><path d="M14 10l2.5 2.5"/></svg>
         <span class="nav-text">密钥</span>
       </button>
+      <button data-tab="usage" title="用量">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20V10"/><path d="M10 20V4"/><path d="M16 20v-7"/><path d="M22 20H2"/></svg>
+        <span class="nav-text">用量</span>
+      </button>
       <button data-tab="logs" title="日志">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v16a2 2 0 0 0 2 2h16"/><path d="m7 15 4-4 3 3 5-5"/></svg>
         <span class="nav-text">日志</span>
@@ -254,7 +258,46 @@
               <th scope="col">Tokens</th><th scope="col">账号</th><th scope="col">错误</th>
             </tr></thead><tbody id="logs"></tbody></table>
           </div>
-          <div class="hint">日志在进程内保留最近 300 条（重启清零）；流式请求的 token 用量不进日志。</div>
+          <div class="hint">日志在进程内保留最近 300 条（重启清零）；同时以 JSONL 落盘到状态文件同目录的 requests.jsonl（32MB 滚动）。</div>
+        </div>
+      </section>
+
+      <section id="tab-usage" class="tab">
+        <div class="page-head">
+          <div>
+            <h1>用量统计</h1>
+            <p class="sub">请求数、token 用量与耗时（进程内统计，重启清零）</p>
+          </div>
+          <div class="actions">
+            <button class="btn" id="reloadUsage">刷新</button>
+          </div>
+        </div>
+        <div class="cards" id="usageKpis"></div>
+        <div class="panel">
+          <div class="panel-head">
+            <h2>最近 24 小时</h2>
+            <div class="actions"><span id="usageHourMeta" class="muted mono"></span></div>
+          </div>
+          <div class="bars" id="usageBars"></div>
+          <div class="hint">柱高 = 请求数；悬停看该小时的 prompt / completion token。</div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h2>按模型</h2></div>
+          <div class="table-wrap">
+            <table><thead><tr>
+              <th scope="col">模型</th><th scope="col">请求</th><th scope="col">错误</th>
+              <th scope="col">Prompt tokens</th><th scope="col">Completion tokens</th><th scope="col">平均耗时</th>
+            </tr></thead><tbody id="usageModels"></tbody></table>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h2>按账号 / 端点</h2></div>
+          <div class="table-wrap">
+            <table><thead><tr>
+              <th scope="col">维度</th><th scope="col">值</th><th scope="col">请求</th><th scope="col">错误</th>
+              <th scope="col">Prompt tokens</th><th scope="col">Completion tokens</th>
+            </tr></thead><tbody id="usageBreakdown"></tbody></table>
+          </div>
         </div>
       </section>
 

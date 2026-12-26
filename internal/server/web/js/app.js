@@ -60,6 +60,13 @@ async function refreshKeys() {
   } catch { /* 忽略 */ }
 }
 
+async function refreshUsage() {
+  try {
+    const stats = await api.get("/api/stats");
+    renderUsage(stats, state.accounts);
+  } catch { /* 忽略 */ }
+}
+
 async function refreshLogs() {
   try {
     const data = await api.get("/api/logs");
@@ -215,7 +222,7 @@ async function refreshAll() {
   await refreshStatus();
   renderAccounts(state.accounts, accountActions);
   renderAccountsTabMeta();
-  await Promise.all([refreshProxies(), refreshKeys(), refreshLogs()]);
+  await Promise.all([refreshProxies(), refreshKeys(), refreshLogs(), refreshUsage()]);
 }
 
 function pollTick() {
@@ -248,6 +255,7 @@ function showTab(name, skipHash) {
   if (name === "logs") refreshLogs();
   if (name === "keys") refreshKeys();
   if (name === "proxies") refreshProxies();
+  if (name === "usage") refreshUsage();
   if (name === "overview" || name === "settings") refreshAll();
 }
 
@@ -312,6 +320,7 @@ function initEvents() {
   $("#addKey").addEventListener("click", addKey);
   $("#keyName").addEventListener("keydown", (ev) => { if (ev.key === "Enter") addKey(); });
   $("#reloadLogs").addEventListener("click", () => refreshLogs().then(() => toast("日志已刷新", "ok")));
+  $("#reloadUsage").addEventListener("click", () => refreshUsage().then(() => toast("用量已刷新", "ok")));
   $("#logLive").addEventListener("click", () => {
     state.logLive = !state.logLive;
     const btn = $("#logLive");

@@ -1385,3 +1385,44 @@ func TestAdminSessionKeysMaskingAndDrain(t *testing.T) {
 		t.Fatalf("健康检查在排空中仍应 200，得到 %d", hresp.StatusCode)
 	}
 }
+
+// /api/stats 聚合请求数 / token / 按模型 / 24h 分桶。
+func TestStatsEndpoint(t *testing.T) {
+	h := newHarness(t, 1)
+	for i := 0; i < 2; i++ {
+		resp := h.do(t, http.MethodPost, "/v1/chat/completions",
+			`{"model":"free","messages":[{"role":"user","content":"hi"}]}`)
+		resp.Body.Close()
+	}
+	resp := h.do(t, http.MethodGet, "/api/stats", "")
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("/api/stats 应 200，得到 %d", resp.StatusCode)
+	}
+	var out struct {
+		Totals struct {
+			Requests   int64 `json:"requests"`
+			Prompt     int64 `json:"promptTokens"`
+			Completion int64 `json:"completionTokens"`
+		} `json:"totals"`
+		ByModel []struct {
+			Key      string `json:"key"`
+			Requests int64  `json:"requests"`
+		} `json:"byModel"`
+		Hourly []struct {
+			Requests int64 `json:"requests"`
+		} `json:"hourly"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	if out.Totals.Requests != 2 || out.Totals.Prompt == 0 {
+		t.Fatalf("总量不对: %+v", out.Totals)
+	}
+	if len(out.ByModel) != 1 || out.ByModel[0].Key != "free" || out.ByModel[0].Requests != 2 {
+		t.Fatalf("按模型统计不对: %+v", out.ByModel)
+	}
+	if len(out.Hourly) == 0 || out.Hourly[0].Requests != 2 {
+		t.Fatalf("24h 分桶不对: %+v", out.Hourly)
+	}
+}

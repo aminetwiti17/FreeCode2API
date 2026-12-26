@@ -354,3 +354,18 @@ pre.snippet{
 
 /* 日志状态色 */
 .status-ok{color:var(--ok)}.status-warn{color:var(--warn)}.status-err{color:var(--err)}
+
+/* 用量面板：24 小时柱状图 */
+.bars {
+  display: flex; align-items: flex-end; gap: 4px;
+  height: 140px; padding: 8px 2px 0;
+}
+.bar-slot { flex: 1; display: flex; flex-direction: column; align-items: center; height: 100%; min-width: 0; }
+.bar {
+  width: 100%; max-width: 26px; min-height: 2px;
+  background: var(--accent, #4f8cff); border-radius: 3px 3px 0 0;
+  transition: height .2s ease;
+}
+.bar.has-err { background: var(--err, #e5484d); }
+.bar-slot:hover .bar { filter: brightness(1.2); }
+.bar-label { font-size: 10px; color: var(--muted, #888); margin-top: 3px; }
