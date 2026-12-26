@@ -18,6 +18,21 @@ type CatalogModel struct {
 type Catalog struct {
 	Models       []CatalogModel `json:"models"`
 	DefaultModel string         `json:"defaultModel"`
+	// ErgoVoucher 是当日模型凭证（ergo 模型）的领取状态。
+	ErgoVoucher *ErgoVoucher `json:"ergoVoucher,omitempty"`
+}
+
+// ErgoVoucher 是模型凭证（ergo 模型日额度）的空位与已领凭证。
+type ErgoVoucher struct {
+	NextClaimableVoucherID string             `json:"nextClaimableVoucherId,omitempty"`
+	ActiveVoucher          *ErgoVoucherTicket `json:"activeVoucher,omitempty"`
+}
+
+// ErgoVoucherTicket 是一张已领取的凭证。
+type ErgoVoucherTicket struct {
+	ID        string `json:"id,omitempty"`
+	Status    string `json:"status,omitempty"`
+	ExpiresAt string `json:"expiresAt,omitempty"`
 }
 
 // SessionUser 是 /api/auth/get-session 返回的账号主体。
@@ -74,6 +89,43 @@ func (c *Client) FetchCatalog(ctx context.Context, cred *Credential) (*Catalog, 
 		out.DefaultModel = out.Models[0].ID
 	}
 	return &out, nil
+}
+
+// Usage 拉账号用量（/api/workspace/usage）：today.usedRatio / resetsAt、totals、activity。
+func (c *Client) Usage(ctx context.Context, cred *Credential) (map[string]any, error) {
+	resp, err := c.send(ctx, cred, http.MethodGet, c.APIOrigin, pathUsage, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, _ := readAllLimited(resp.Body, 1<<20)
+	var payload map[string]any
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, fmt.Errorf("用量响应解析失败: %w", err)
+	}
+	if u, ok := payload["usage"].(map[string]any); ok {
+		return u, nil
+	}
+	return payload, nil
+}
+
+// ClaimVoucher 领一张模型凭证（ergo 的日额度）。
+func (c *Client) ClaimVoucher(ctx context.Context, cred *Credential, voucherID string) (map[string]any, error) {
+	body, err := json.Marshal(map[string]string{"voucherId": voucherID})
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.send(ctx, cred, http.MethodPost, c.APIOrigin, pathVoucherClaim, body, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, _ := readAllLimited(resp.Body, 1<<20)
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, fmt.Errorf("凭证响应解析失败: %w", err)
+	}
+	return payload, nil
 }
 
 // Conversation 是上游会话标识。

@@ -106,6 +106,11 @@ func (s *Server) conversationFor(r *http.Request, payload map[string]any, model 
 	if e, ok := s.affinity.get(key); ok {
 		conv.AccountID, conv.ID, conv.CreatedAt = e.AccountID, e.ConvID, e.CreatedAt
 	}
+	// 调试/运维用：客户端可用 X-Freecode-Account 指定本次请求优先用哪个账号
+	// （和会话亲和一样只是优先，账号不可用时仍会换号）。
+	if h := strings.TrimSpace(r.Header.Get("x-freecode-account")); h != "" {
+		conv.AccountID = h
+	}
 	if h := strings.TrimSpace(r.Header.Get("x-freecode-conversation")); h != "" {
 		conv.ID = h
 	}

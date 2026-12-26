@@ -90,7 +90,23 @@ func (f *fakeUpstream) handler() http.Handler {
 				{"id": "gemini-neon", "label": "Gemini Helium"},
 			},
 			"defaultModel": "free",
+			"ergoVoucher":  map[string]any{"nextClaimableVoucherId": "v-test"},
 		})
+	})
+	mux.HandleFunc("/api/workspace/usage", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]any{"usage": map[string]any{
+			"today":  map[string]any{"usedRatio": 0.75, "resetsAt": "2026-12-27T00:00:00Z"},
+			"totals": map[string]any{"messages": 12, "tokens": 3400},
+		}})
+	})
+	mux.HandleFunc("/api/workspace/model-vouchers/claim", func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body["voucherId"] != "v-test" {
+			w.WriteHeader(400)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"modelAvailable": true, "voucher": map[string]any{"status": "active", "expiresAt": "2026-12-27T00:00:00Z"}})
 	})
 	mux.HandleFunc("/api/workspace/inference/v1/messages", func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -1506,5 +1522,62 @@ func TestDailyBudgetCooldownParsing(t *testing.T) {
 		if got := dailyBudgetCooldown(c.msg); got != c.want {
 			t.Fatalf("dailyBudgetCooldown(%q) = %v, want %v", c.msg, got, c.want)
 		}
+	}
+}
+
+// 账号额度与模型凭证管理接口。
+func TestAccountUsageAndVoucher(t *testing.T) {
+	h := newHarness(t, 1)
+	acct := h.store.Accounts()[0]
+
+	resp := h.do(t, http.MethodGet, "/api/accounts/"+acct.ID+"/usage", "")
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("usage 应 200，得到 %d", resp.StatusCode)
+	}
+	var out struct {
+		Usage   map[string]any `json:"usage"`
+		Voucher struct {
+			NextClaimableVoucherID string `json:"nextClaimableVoucherId"`
+		} `json:"ergoVoucher"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	totals, _ := out.Usage["totals"].(map[string]any)
+	if totals == nil || totals["tokens"].(float64) != 3400 {
+		t.Fatalf("usage 不对: %+v", out.Usage)
+	}
+	if out.Voucher.NextClaimableVoucherID != "v-test" {
+		t.Fatalf("凭证信息不对: %+v", out.Voucher)
+	}
+
+	cresp := h.do(t, http.MethodPost, "/api/accounts/"+acct.ID+"/claim-voucher", "")
+	cresp.Body.Close()
+	if cresp.StatusCode != 200 {
+		t.Fatalf("领取凭证应 200，得到 %d", cresp.StatusCode)
+	}
+}
+
+// X-Freecode-Account 头：优先用指定账号（运维/调试用），账号不可用时仍换号。
+func TestAccountPinHeader(t *testing.T) {
+	h := newHarness(t, 2)
+	accounts := h.store.Accounts()
+	want := accounts[1].ID
+	req, _ := http.NewRequest(http.MethodPost, h.ts.URL+"/v1/chat/completions",
+		strings.NewReader(`{"model":"free","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("content-type", "application/json")
+	req.Header.Set("X-Freecode-Account", want)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("请求失败: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("应 200，得到 %d", resp.StatusCode)
+	}
+	logs := h.srv.logs.Recent(1)
+	if len(logs) != 1 || logs[0].Account != want {
+		t.Fatalf("应命中指定账号 %s，实际 %+v", want, logs)
 	}
 }

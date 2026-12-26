@@ -117,6 +117,14 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request) {
 		s.handleIdentityRotate(w, r, strings.TrimSuffix(id, "/rotate-identity"))
 		return
 	}
+	if strings.HasSuffix(id, "/usage") {
+		s.handleAccountUsage(w, r, strings.TrimSuffix(id, "/usage"))
+		return
+	}
+	if strings.HasSuffix(id, "/claim-voucher") {
+		s.handleAccountClaimVoucher(w, r, strings.TrimSuffix(id, "/claim-voucher"))
+		return
+	}
 	switch r.Method {
 	case http.MethodDelete:
 		found, err := s.Store.DeleteAccount(id)
