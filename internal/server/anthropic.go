@@ -44,16 +44,16 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	payload["model"] = upstreamModel
-	normalized, err := json.Marshal(payload)
-	if err != nil {
-		writeAnthropicErr(w, http.StatusBadRequest, "请求体序列化失败", "invalid_request_error")
-		return
-	}
 	stream, _ := payload["stream"].(bool)
 	conv := s.conversationFor(r, payload, requestedModel)
 
-	resp, acct, err := s.upstreamCall(conv, func(a *store.Account) (*http.Response, error) {
-		return s.Client.OpenMessages(r.Context(), a.Credential(), normalized, freecode.Conversation{ID: conv.ID, CreatedAt: conv.CreatedAt})
+	resp, acct, err := s.upstreamCall(conv, upstreamModel, func(a *store.Account, model string) (*http.Response, error) {
+		payload["model"] = model
+		body, merr := json.Marshal(payload)
+		if merr != nil {
+			return nil, merr
+		}
+		return s.Client.OpenMessages(r.Context(), a.Credential(), body, freecode.Conversation{ID: conv.ID, CreatedAt: conv.CreatedAt})
 	})
 	if err != nil {
 		s.logFailure(r, "/v1/messages", requestedModel, acct, err, started, stream)

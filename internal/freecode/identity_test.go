@@ -3,6 +3,7 @@ package freecode
 import (
 	"encoding/base64"
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -123,7 +124,7 @@ func TestMemoryBucket(t *testing.T) {
 
 func TestInstallIDPathUsesAppData(t *testing.T) {
 	t.Setenv("APPDATA", `C:\Users\x\AppData\Roaming`)
-	if got, want := installIDPath(), `C:\Users\x\AppData\Roaming\freecode\installation.json`; got != want {
+	if got, want := installIDPath(), filepath.Join(`C:\Users\x\AppData\Roaming`, "freecode", "installation.json"); got != want {
 		t.Fatalf("installIDPath = %s, want %s", got, want)
 	}
 	if !isValidInstallID("h1_" + "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") {

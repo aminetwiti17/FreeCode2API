@@ -13,14 +13,15 @@ var latencyBuckets = []float64{0.1, 0.25, 0.5, 1, 2, 5, 10, 30, 60, 120}
 
 // metrics 是进程内指标，喂 /metrics（Prometheus 文本格式，零依赖）。
 type metrics struct {
-	mu       sync.Mutex
-	started  time.Time
-	requests map[string]int64 // "path|status" → 次数
-	codes    map[string]int64 // 上游错误码 → 次数
-	tokensIn map[string]int64 // 模型 → prompt tokens
-	tokOut   map[string]int64 // 模型 → completion tokens
-	byAcct   map[string]int64 // 账号 → 上游调用次数
-	lat      map[string][]int64
+	mu            sync.Mutex
+	started       time.Time
+	requests      map[string]int64 // "path|status" → 次数
+	codes         map[string]int64 // 上游错误码 → 次数
+	ergoFallbacks map[string]int64 // 账号 → free 额度用尽后改用 ergo 的次数
+	tokensIn      map[string]int64 // 模型 → prompt tokens
+	tokOut        map[string]int64 // 模型 → completion tokens
+	byAcct        map[string]int64 // 账号 → 上游调用次数
+	lat           map[string][]int64
 
 	// 面板统计用（/api/stats）：总量 / 按模型 / 按账号 / 按路径 / 24 小时分桶。
 	totalReq      int64
@@ -55,17 +56,18 @@ type hourBucket struct {
 
 func newMetrics() *metrics {
 	return &metrics{
-		started:    time.Now(),
-		byModel:    map[string]*usageStat{},
-		acctDetail: map[string]*usageStat{},
-		byPath:     map[string]*usageStat{},
-		byKey:      map[string]*usageStat{},
-		requests:   map[string]int64{},
-		codes:      map[string]int64{},
-		tokensIn:   map[string]int64{},
-		tokOut:     map[string]int64{},
-		byAcct:     map[string]int64{},
-		lat:        map[string][]int64{},
+		started:       time.Now(),
+		byModel:       map[string]*usageStat{},
+		acctDetail:    map[string]*usageStat{},
+		byPath:        map[string]*usageStat{},
+		byKey:         map[string]*usageStat{},
+		requests:      map[string]int64{},
+		codes:         map[string]int64{},
+		ergoFallbacks: map[string]int64{},
+		tokensIn:      map[string]int64{},
+		tokOut:        map[string]int64{},
+		byAcct:        map[string]int64{},
+		lat:           map[string][]int64{},
 	}
 }
 
@@ -136,6 +138,18 @@ func (m *metrics) observe(e LogEntry) {
 	b.Completion += int64(e.CompletionTokens)
 }
 
+func (m *metrics) noteErgoFallback(accountID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.ergoFallbacks == nil {
+		m.ergoFallbacks = map[string]int64{}
+	}
+	if accountID == "" {
+		accountID = "-"
+	}
+	m.ergoFallbacks[accountID]++
+}
+
 func (m *metrics) noteCode(code string) {
 	if code == "" {
 		return
@@ -157,6 +171,10 @@ func (m *metrics) render() string {
 	for _, k := range sortedKeys(m.requests) {
 		path, status, _ := strings.Cut(k, "|")
 		fmt.Fprintf(&b, "freecode2api_requests_total{path=%q,status=%q} %d\n", path, status, m.requests[k])
+	}
+	write("freecode2api_ergo_fallbacks_total", "counter", "free 日额度用尽后改用 ergo 的次数")
+	for _, k := range sortedKeys(m.ergoFallbacks) {
+		fmt.Fprintf(&b, "freecode2api_ergo_fallbacks_total{account=%q} %d\n", k, m.ergoFallbacks[k])
 	}
 	write("freecode2api_upstream_error_codes_total", "counter", "上游错误码计数")
 	for _, k := range sortedKeys(m.codes) {

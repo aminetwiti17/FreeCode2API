@@ -45,8 +45,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIErr(w, http.StatusBadRequest, err.Error(), "invalid_request_error")
 		return
 	}
-	normalized, err := json.Marshal(translated)
-	if err != nil {
+	if _, err := json.Marshal(translated); err != nil {
 		writeOpenAIErr(w, http.StatusBadRequest, "请求体序列化失败", "invalid_request_error")
 		return
 	}
@@ -59,8 +58,13 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	conv := s.conversationFor(r, payload, requestedModel)
 
-	resp, acct, err := s.upstreamCall(conv, func(a *store.Account) (*http.Response, error) {
-		return s.Client.OpenMessages(r.Context(), a.Credential(), normalized, freecode.Conversation{ID: conv.ID, CreatedAt: conv.CreatedAt})
+	resp, acct, err := s.upstreamCall(conv, upstreamModel, func(a *store.Account, model string) (*http.Response, error) {
+		translated["model"] = model
+		body, merr := json.Marshal(translated)
+		if merr != nil {
+			return nil, merr
+		}
+		return s.Client.OpenMessages(r.Context(), a.Credential(), body, freecode.Conversation{ID: conv.ID, CreatedAt: conv.CreatedAt})
 	})
 	if err != nil {
 		s.logFailure(r, "/v1/chat/completions", requestedModel, acct, err, started, stream)

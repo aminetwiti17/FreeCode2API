@@ -33,6 +33,10 @@ type fakeUpstream struct {
 	// catalogFail 为 true 时模型目录返回 400（测试目录刷新的失败退避）。
 	catalogFail  bool
 	catalogCalls int
+	// dailyBudgetExhausted 为 true 时 free 模型返回 429 model_user_daily_budget_exhausted；
+	// ergoAvailable 为 true 时目录里带 ergo（模拟 Ergo 凭证）。
+	dailyBudgetExhausted bool
+	ergoAvailable        bool
 	// convIDs / convCreated 记录推理请求带的会话标识（测试会话亲和）。
 	convIDs     []string
 	convCreated []string
@@ -42,6 +46,27 @@ func (f *fakeUpstream) forbid() string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.forbidCode
+}
+
+// catalogModels 返回假上游的模型目录（ergoAvailable 时带 ergo）。
+func (f *fakeUpstream) catalogModels() []map[string]any {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	models := []map[string]any{
+		{"id": "free", "label": "DeepSeek 4.1 Flash 12-14"},
+		{"id": "gemini-neon", "label": "Gemini Helium"},
+	}
+	if f.ergoAvailable {
+		models = append(models, map[string]any{"id": "ergo", "label": "Ergo"})
+	}
+	return models
+}
+
+// budgetExhausted 报告这个模型是否要返回 429 日额度用尽。
+func (f *fakeUpstream) budgetExhausted(model any) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.dailyBudgetExhausted && model == "free"
 }
 
 func (f *fakeUpstream) handler() http.Handler {
@@ -85,10 +110,7 @@ func (f *fakeUpstream) handler() http.Handler {
 			return
 		}
 		writeJSON(w, 200, map[string]any{
-			"models": []map[string]any{
-				{"id": "free", "label": "DeepSeek 4.1 Flash 12-14"},
-				{"id": "gemini-neon", "label": "Gemini Helium"},
-			},
+			"models":       f.catalogModels(),
 			"defaultModel": "free",
 			"ergoVoucher":  map[string]any{"nextClaimableVoucherId": "v-test"},
 		})
@@ -124,6 +146,12 @@ func (f *fakeUpstream) handler() http.Handler {
 			w.Header().Set("content-type", "application/json")
 			w.WriteHeader(500)
 			_, _ = w.Write([]byte(`{"type":"error","error":{"type":"api_error","message":"boom"}}`))
+			return
+		}
+		if f.budgetExhausted(payload["model"]) {
+			w.Header().Set("content-type", "application/json")
+			w.WriteHeader(429)
+			_, _ = w.Write([]byte(`{"code":"model_user_daily_budget_exhausted","message":"You've used your daily allowance. It resets in 9h 26m."}`))
 			return
 		}
 		if code := f.forbid(); code != "" {
@@ -1579,5 +1607,58 @@ func TestAccountPinHeader(t *testing.T) {
 	logs := h.srv.logs.Recent(1)
 	if len(logs) != 1 || logs[0].Account != want {
 		t.Fatalf("应命中指定账号 %s，实际 %+v", want, logs)
+	}
+}
+
+// free 日额度用尽（429 model_user_daily_budget_exhausted）且账号目录有 ergo：
+// 同一账号换 ergo 重试同一请求，账号不进冷却。
+func TestFreeBudgetExhaustedFallsBackToErgo(t *testing.T) {
+	h := newHarness(t, 1)
+	acct := h.store.Accounts()[0]
+	h.upstream.mu.Lock()
+	h.upstream.dailyBudgetExhausted = true
+	h.upstream.ergoAvailable = true
+	h.upstream.mu.Unlock()
+
+	resp := h.do(t, http.MethodPost, "/v1/chat/completions",
+		`{"model":"free","messages":[{"role":"user","content":"hi"}]}`)
+	body := readBody(t, resp)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("应回退 ergo 后 200，得到 %d: %s", resp.StatusCode, body)
+	}
+	h.upstream.mu.Lock()
+	sentModel, _ := h.upstream.lastBody["model"].(string)
+	h.upstream.mu.Unlock()
+	if sentModel != "ergo" {
+		t.Fatalf("上游收到的模型应为 ergo，实际 %q", sentModel)
+	}
+	logs := h.srv.logs.Recent(1)
+	if len(logs) != 1 || logs[0].Status != 200 || logs[0].Account != acct.ID {
+		t.Fatalf("日志不对: %+v", logs)
+	}
+	if until, reason := h.srv.Pool.Status(acct.ID); !until.IsZero() {
+		t.Fatalf("回退成功的账号不应进冷却: %v %s", until, reason)
+	}
+}
+
+// 没有 ergo 凭证的账号：429 走原路（透传/冷却换号），不会去试 ergo。
+func TestFreeBudgetExhaustedWithoutErgoDoesNotFallback(t *testing.T) {
+	h := newHarness(t, 1)
+	h.upstream.mu.Lock()
+	h.upstream.dailyBudgetExhausted = true
+	h.upstream.mu.Unlock()
+
+	resp := h.do(t, http.MethodPost, "/v1/chat/completions",
+		`{"model":"free","messages":[{"role":"user","content":"hi"}]}`)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("应透传 429，得到 %d", resp.StatusCode)
+	}
+	h.upstream.mu.Lock()
+	sentModel, _ := h.upstream.lastBody["model"].(string)
+	h.upstream.mu.Unlock()
+	if sentModel != "free" {
+		t.Fatalf("无 ergo 时不应改写模型，实际 %q", sentModel)
 	}
 }

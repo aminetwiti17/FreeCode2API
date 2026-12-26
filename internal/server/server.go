@@ -35,8 +35,12 @@ type Server struct {
 	limiter  *accountLimiter
 	breaker  *circuitBreaker
 	sessions *sessionStore
-	keyLim   *keyLimiter
-	draining atomic.Bool
+
+	// capabilities 缓存各账号的模型目录（ergo 回退时判断账号有没有该模型）。
+	capMu        sync.Mutex
+	capabilities map[string]*modelCapability
+	keyLim       *keyLimiter
+	draining     atomic.Bool
 
 	// proxies 是出口代理池运行时（账号级出口绑定 / 健康台账 / 预检）。
 	proxies *proxyManager
@@ -220,11 +224,12 @@ const maxAccountAttempts = 4
 
 // upstreamCall 用号池里的账号发起一次上游调用，失败按策略换号。
 //
-// fn 拿到账号后用其凭据发请求；返回的 *HTTPError 决定是冷却换号、封禁换号
-// 还是直接终止（客户端请求本身不合法）。
+// fn 拿到账号与本次使用的模型名后发请求：失败时返回的 *HTTPError 决定是冷却换号、
+// 封禁换号还是直接终止（客户端请求本身不合法）。model 是上游模型名（如 "free"），
+// 遇免费日额度用尽且账号有 ergo 凭证时会用它重试（见 tryErgoFallback）。
 //
 // conv 非 nil 时做会话亲和：优先用会话绑定的账号，成功后记住绑定，换号则解除。
-func (s *Server) upstreamCall(conv *conversation, fn func(acct *store.Account) (*http.Response, error)) (*http.Response, *store.Account, error) {
+func (s *Server) upstreamCall(conv *conversation, model string, fn func(acct *store.Account, model string) (*http.Response, error)) (*http.Response, *store.Account, error) {
 	if !s.breaker.allow() {
 		return nil, nil, errBreakerOpen
 	}
@@ -254,23 +259,18 @@ func (s *Server) upstreamCall(conv *conversation, fn func(acct *store.Account) (
 			excluded[acct.ID] = true
 			continue
 		}
-		resp, err := fn(acct)
+		resp, err := fn(acct, model)
 		if err == nil {
-			s.breaker.record(true)
-			s.proxies.report(acct.Proxy, nil)
-			s.Pool.OK(acct.ID)
-			if conv != nil {
-				conv.AccountID = acct.ID
-				s.affinity.put(conv.Key, acct.ID, conv.ID, conv.CreatedAt)
+			return s.upstreamSuccess(conv, acct, resp, release), acct, nil
+		}
+		// free 日额度用尽但账号目录里有 ergo（凭证额度）：同一账号换 ergo 重试同一请求。
+		if he, isHTTP := err.(*freecode.HTTPError); isHTTP && he.Code == "model_user_daily_budget_exhausted" && model == "free" && s.accountHasModel(acct, "ergo") {
+			if resp2, err2 := fn(acct, "ergo"); err2 == nil {
+				s.noteErgoFallback(acct.ID)
+				return s.upstreamSuccess(conv, acct, resp2, release), acct, nil
+			} else {
+				err = err2
 			}
-			s.Store.UpdateAccountDebounced(acct.ID, func(a *store.Account) bool {
-				a.LastUsedAt = time.Now().Unix()
-				a.LastError = ""
-				return true
-			})
-			// 并发位持有到响应体关闭（流式请求可能跑很久）。
-			resp.Body = &releaseBody{ReadCloser: resp.Body, release: release}
-			return resp, acct, nil
 		}
 		release()
 		lastErr = err
