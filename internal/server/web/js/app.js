@@ -2,7 +2,7 @@
 import { $, mk, clear, closeMenu, toast, confirmDialog, promptDialog } from "./dom.js";
 import { api, run, askPw, copyText } from "./api.js";
 import {
-  renderKPIs, renderRuntime, renderModels, renderAccounts, renderProxies, renderKeys, renderLogs, renderSettings,
+  renderKPIs, renderRuntime, renderModels, renderAccounts, renderProxies, renderKeys, renderLogs, renderSettings, renderUsage,
 } from "./views.js";
 
 const state = {
