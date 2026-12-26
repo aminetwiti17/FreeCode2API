@@ -1633,9 +1633,16 @@ func TestFreeBudgetExhaustedFallsBackToErgo(t *testing.T) {
 	if sentModel != "ergo" {
 		t.Fatalf("上游收到的模型应为 ergo，实际 %q", sentModel)
 	}
+	// 客户端能看到回退：响应头 + 日志里 servedModel。
+	if resp.Header.Get("x-freecode-upstream-model") != "ergo" || resp.Header.Get("x-freecode-model-fallback") != "free->ergo" {
+		t.Fatalf("回退响应头不对: %v", resp.Header)
+	}
 	logs := h.srv.logs.Recent(1)
 	if len(logs) != 1 || logs[0].Status != 200 || logs[0].Account != acct.ID {
 		t.Fatalf("日志不对: %+v", logs)
+	}
+	if logs[0].Model != "free" || logs[0].ServedModel != "ergo" {
+		t.Fatalf("日志应记请求模型 free + servedModel ergo，实际 %+v", logs[0])
 	}
 	if until, reason := h.srv.Pool.Status(acct.ID); !until.IsZero() {
 		t.Fatalf("回退成功的账号不应进冷却: %v %s", until, reason)

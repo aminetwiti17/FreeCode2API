@@ -14,7 +14,9 @@ type LogEntry struct {
 	CompletionTokens int    `json:"completionTokens"`
 	Stream           bool   `json:"stream"`
 	KeyID            string `json:"keyId,omitempty"`
-	Error            string `json:"error,omitempty"`
+	// ServedModel 是实际发给上游的模型（回退 ergo 时与 Model 不同；没回退为空）。
+	ServedModel string `json:"servedModel,omitempty"`
+	Error       string `json:"error,omitempty"`
 }
 
 // logRing 是固定容量的请求日志环形缓冲（只保留最近 N 条）。

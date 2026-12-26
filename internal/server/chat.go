@@ -71,6 +71,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeUpstreamError(w, err, false)
 		return
 	}
+	writeModelHeaders(w, conv, upstreamModel)
 	defer resp.Body.Close()
 
 	if stream {
@@ -88,7 +89,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		sw, serr := gateway.StreamChatFromMessages(w, flush, resp.Body, requestedModel, includeUsage)
 		in, out := sw.Usage()
 		entry := LogEntry{
-			Time: started.Unix(), Path: "/v1/chat/completions", Model: requestedModel, KeyID: apiKeyID(r), Account: acct.ID,
+			Time: started.Unix(), Path: "/v1/chat/completions", Model: requestedModel, KeyID: apiKeyID(r), Account: acct.ID, ServedModel: modelFallback(conv, upstreamModel),
 			Status: http.StatusOK, DurationMs: time.Since(started).Milliseconds(), Stream: true,
 			PromptTokens: in, CompletionTokens: out,
 		}
@@ -116,7 +117,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 	usage, _ := out["usage"].(map[string]any)
 	s.record(LogEntry{
-		Time: started.Unix(), Path: "/v1/chat/completions", Model: requestedModel, KeyID: apiKeyID(r), Account: acct.ID,
+		Time: started.Unix(), Path: "/v1/chat/completions", Model: requestedModel, KeyID: apiKeyID(r), Account: acct.ID, ServedModel: modelFallback(conv, upstreamModel),
 		Status: http.StatusOK, DurationMs: time.Since(started).Milliseconds(),
 		PromptTokens:     intField(usage, "prompt_tokens"),
 		CompletionTokens: intField(usage, "completion_tokens"),

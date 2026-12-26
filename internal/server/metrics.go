@@ -80,9 +80,15 @@ func (m *metrics) observe(e LogEntry) {
 	if e.Account != "" {
 		m.byAcct[e.Account]++
 	}
-	if e.Model != "" {
-		m.tokensIn[e.Model] += int64(e.PromptTokens)
-		m.tokOut[e.Model] += int64(e.CompletionTokens)
+	// 统计按实际服务的模型计（回退 ergo 时计在 ergo 名下）：
+	// 否则 free 用尽的账号的 token 仍算在 free 里，看不出额度花在哪了。
+	served := e.Model
+	if e.ServedModel != "" {
+		served = e.ServedModel
+	}
+	if served != "" {
+		m.tokensIn[served] += int64(e.PromptTokens)
+		m.tokOut[served] += int64(e.CompletionTokens)
 	}
 	buckets := m.lat[e.Path]
 	if buckets == nil {
@@ -112,7 +118,7 @@ func (m *metrics) observe(e LogEntry) {
 		st.Completion += int64(e.CompletionTokens)
 		st.DurationMs += e.DurationMs
 	}
-	bump(m.byModel, e.Model)
+	bump(m.byModel, served)
 	bump(m.acctDetail, e.Account)
 	bump(m.byPath, e.Path)
 	bump(m.byKey, e.KeyID)

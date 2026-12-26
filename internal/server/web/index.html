@@ -167,6 +167,22 @@
           </div>
           <div class="hint">账号凭据（refresh token + DPoP 私钥）只存在状态文件里，页面不展示；出口绑定见「出口代理」页。</div>
         </div>
+        <div class="panel">
+          <div class="panel-head">
+            <h2>账号额度</h2>
+            <div class="actions">
+              <span id="quotaMeta" class="muted mono"></span>
+              <button class="btn" id="reloadQuota">刷新额度</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table><thead><tr>
+              <th scope="col">账号</th><th scope="col">今日 free</th><th scope="col">重置</th>
+              <th scope="col">累计</th><th scope="col">模型</th><th scope="col">Ergo 凭证</th>
+            </tr></thead><tbody id="acctQuota"></tbody></table>
+          </div>
+          <div class="hint">今日 free 用完（100%）且目录里有 <code>ergo</code> 时，网关会自动用该账号的 Ergo 凭证重试同一请求，响应头会带 <code>x-freecode-model-fallback</code>。</div>
+        </div>
       </section>
 
       <section id="tab-proxies" class="tab">

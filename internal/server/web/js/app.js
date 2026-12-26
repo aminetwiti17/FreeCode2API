@@ -2,7 +2,7 @@
 import { $, mk, clear, closeMenu, toast, confirmDialog, promptDialog } from "./dom.js";
 import { api, run, askPw, copyText } from "./api.js";
 import {
-  renderKPIs, renderRuntime, renderModels, renderAccounts, renderProxies, renderKeys, renderLogs, renderSettings, renderUsage,
+  renderKPIs, renderRuntime, renderModels, renderAccounts, renderProxies, renderKeys, renderLogs, renderSettings, renderUsage, renderAccountQuota,
 } from "./views.js";
 
 const state = {
@@ -67,6 +67,37 @@ async function refreshUsage() {
   } catch { /* 忽略 */ }
 }
 
+async function refreshAccountQuota() {
+  try {
+    const accts = state.accounts || [];
+    const results = await Promise.all(accts.map(async (a) => {
+      try {
+        const d = await api.get("/api/accounts/" + encodeURIComponent(a.id) + "/usage");
+        const u = d.usage || {};
+        const today = u.today || {};
+        const totals = u.totals || {};
+        const v = d.ergoVoucher || {};
+        return {
+          account: a,
+          usedRatio: today.usedRatio,
+          resetsAt: today.resetsAt,
+          tokens: totals.tokens,
+          messages: totals.messages,
+          models: (d.models || []).map((m) => m.id),
+          voucherActive: !!(v.activeVoucher),
+          voucherExpires: v.activeVoucher ? v.activeVoucher.expiresAt : "",
+          voucherClaimable: !v.activeVoucher && !!v.nextClaimableVoucherId,
+          error: d.usageError || d.catalogError || "",
+        };
+      } catch (err) {
+        return { account: a, error: err && err.message ? err.message : String(err) };
+      }
+    }));
+    state.quota = results;
+    renderAccountQuota(results, quotaActions);
+  } catch { /* 忽略 */ }
+}
+
 async function refreshLogs() {
   try {
     const data = await api.get("/api/logs");
@@ -109,6 +140,15 @@ const accountActions = {
   async remove(a) {
     if (!(await confirmDialog("删除账号「" + (a.name || a.id) + "」？它的上游凭据也会从状态文件里移除。", "删除账号", "删除"))) return;
     await run(() => api.del("/api/accounts/" + encodeURIComponent(a.id)), "已删除").then(refreshAll);
+  },
+};
+
+const quotaActions = {
+  async claimVoucher(a) {
+    const data = await run(() => api.post("/api/accounts/" + encodeURIComponent(a.id) + "/claim-voucher"));
+    if (!data) return;
+    toast(data.claimed ? "已领取 Ergo 凭证" : (data.message || "没有可领的凭证"), data.claimed ? "ok" : "warn");
+    refreshAccountQuota();
   },
 };
 
@@ -223,6 +263,7 @@ async function refreshAll() {
   renderAccounts(state.accounts, accountActions);
   renderAccountsTabMeta();
   await Promise.all([refreshProxies(), refreshKeys(), refreshLogs(), refreshUsage()]);
+  if (state.tab === "accounts") refreshAccountQuota();
 }
 
 function pollTick() {
@@ -255,6 +296,7 @@ function showTab(name, skipHash) {
   if (name === "logs") refreshLogs();
   if (name === "keys") refreshKeys();
   if (name === "proxies") refreshProxies();
+  if (name === "accounts") refreshAccountQuota();
   if (name === "usage") refreshUsage();
   if (name === "overview" || name === "settings") refreshAll();
 }
@@ -321,6 +363,7 @@ function initEvents() {
   $("#keyName").addEventListener("keydown", (ev) => { if (ev.key === "Enter") addKey(); });
   $("#reloadLogs").addEventListener("click", () => refreshLogs().then(() => toast("日志已刷新", "ok")));
   $("#reloadUsage").addEventListener("click", () => refreshUsage().then(() => toast("用量已刷新", "ok")));
+  $("#reloadQuota").addEventListener("click", () => refreshAccountQuota().then(() => toast("账号额度已刷新", "ok")));
   $("#logLive").addEventListener("click", () => {
     state.logLive = !state.logLive;
     const btn = $("#logLive");

@@ -24,12 +24,13 @@ type modelCapability struct {
 const capabilityCacheTTL = 10 * time.Minute
 
 // upstreamSuccess 是上游调用成功的收尾：记出口/账号健康、会话亲和与最后使用时间。
-func (s *Server) upstreamSuccess(conv *conversation, acct *store.Account, resp *http.Response, release func()) *http.Response {
+func (s *Server) upstreamSuccess(conv *conversation, acct *store.Account, resp *http.Response, release func(), model string) *http.Response {
 	s.breaker.record(true)
 	s.proxies.report(acct.Proxy, nil)
 	s.Pool.OK(acct.ID)
 	if conv != nil {
 		conv.AccountID = acct.ID
+		conv.ServedModel = model
 		s.affinity.put(conv.Key, acct.ID, conv.ID, conv.CreatedAt)
 	}
 	s.Store.UpdateAccountDebounced(acct.ID, func(a *store.Account) bool {
@@ -79,5 +80,25 @@ func (s *Server) accountHasModel(acct *store.Account, model string) bool {
 func (s *Server) noteErgoFallback(accountID string) {
 	if s.metrics != nil {
 		s.metrics.noteErgoFallback(accountID)
+	}
+}
+
+// modelFallback 返回回退后的实际上游模型（没有回退时为空串）。
+func modelFallback(conv *conversation, requested string) string {
+	if conv == nil || conv.ServedModel == "" || conv.ServedModel == requested {
+		return ""
+	}
+	return conv.ServedModel
+}
+
+// writeModelHeaders 让客户端知道这次实际用的上游模型：回退时响应会与请求的模型不同，
+// 客户端必须能看到（否则会以为拿到的还是 free）。
+func writeModelHeaders(w http.ResponseWriter, conv *conversation, requested string) {
+	if conv == nil || conv.ServedModel == "" {
+		return
+	}
+	w.Header().Set("x-freecode-upstream-model", conv.ServedModel)
+	if fb := modelFallback(conv, requested); fb != "" {
+		w.Header().Set("x-freecode-model-fallback", requested+"->"+fb)
 	}
 }

@@ -396,3 +396,60 @@ export function renderUsage(stats, accounts) {
   addRows("密钥", stats.byKey);
   addRows("端点", stats.byPath);
 }
+
+// --- 账号额度（/api/accounts/{id}/usage） ---
+export function renderAccountQuota(rows, actions) {
+  const body = clear($("#acctQuota"));
+  const list = rows || [];
+  let exhausted = 0;
+  list.forEach((r) => {
+    const a = r.account || {};
+    if (r.usedRatio >= 1) exhausted++;
+    const tr = mk("tr");
+
+    const nameTd = mk("td");
+    nameTd.appendChild(mk("div", "", a.name || a.id));
+    if (a.email) nameTd.appendChild(mk("div", "muted fs-11", a.email));
+
+    // 今日 free 用量（usedRatio → 百分比；1 就是用尽）
+    const usedTd = mk("td");
+    if (r.error) {
+      usedTd.appendChild(mk("span", "muted", "—"));
+    } else if (typeof r.usedRatio === "number") {
+      const pct = Math.round(r.usedRatio * 100);
+      usedTd.appendChild(badge(pct + "%", pct >= 100 ? "err" : pct >= 80 ? "warn" : "ok"));
+    } else {
+      usedTd.appendChild(mk("span", "muted", "未知"));
+    }
+
+    const resetTd = mk("td", "muted", r.resetsAt ? fmtTime(Math.floor(Date.parse(r.resetsAt) / 1000)) : "—");
+    const totalTd = mk("td", "muted",
+      r.tokens != null ? fmtNum(r.tokens) + " tokens · " + fmtNum(r.messages || 0) + " 条" : "—");
+    const modelsTd = mk("td", "mono", (r.models || []).join(", ") || "—");
+
+    const voucherTd = mk("td");
+    if (r.error) {
+      voucherTd.appendChild(mk("span", "muted trunc", r.error));
+    } else if (r.voucherActive) {
+      voucherTd.appendChild(badge("已领" + (r.voucherExpires ? " · 至 " + fmtTime(Math.floor(Date.parse(r.voucherExpires) / 1000)) : ""), "ok"));
+    } else if (r.voucherClaimable && actions && actions.claimVoucher) {
+      const btn = mk("button", "btn", "领取 Ergo 凭证");
+      btn.addEventListener("click", () => actions.claimVoucher(a));
+      voucherTd.appendChild(btn);
+    } else {
+      voucherTd.appendChild(mk("span", "muted", "无"));
+    }
+
+    tr.append(nameTd, usedTd, resetTd, totalTd, modelsTd, voucherTd);
+    body.appendChild(tr);
+  });
+  if (!list.length) {
+    const tr = mk("tr");
+    const td = mk("td", "muted", "还没有账号：添加账号后这里会显示每个账号的今日额度与 Ergo 凭证。");
+    td.colSpan = 6;
+    tr.appendChild(td);
+    body.appendChild(tr);
+  }
+  const meta = $("#quotaMeta");
+  if (meta) meta.textContent = list.length ? (list.length + " 个账号 · " + exhausted + " 个 free 已用尽") : "";
+}

@@ -60,6 +60,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		writeUpstreamError(w, err, true)
 		return
 	}
+	writeModelHeaders(w, conv, upstreamModel)
 	defer resp.Body.Close()
 
 	writeUpstreamHeaders(w, resp)
@@ -67,7 +68,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		in, out, serr := copyStream(w, resp.Body)
 		entry := LogEntry{
 			Time: started.Unix(), Path: "/v1/messages", Model: requestedModel, KeyID: apiKeyID(r),
-			Account: acct.ID, Status: resp.StatusCode,
+			Account: acct.ID, ServedModel: modelFallback(conv, upstreamModel), Status: resp.StatusCode,
 			DurationMs: time.Since(started).Milliseconds(), Stream: true,
 			PromptTokens: in, CompletionTokens: out,
 		}
@@ -89,7 +90,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		_, _ = w.Write(raw)
 		if usage := usageFromAnthropicJSON(raw); usage != nil {
 			s.record(LogEntry{
-				Time: started.Unix(), Path: "/v1/messages", Model: requestedModel, KeyID: apiKeyID(r), Account: acct.ID,
+				Time: started.Unix(), Path: "/v1/messages", Model: requestedModel, KeyID: apiKeyID(r), Account: acct.ID, ServedModel: modelFallback(conv, upstreamModel),
 				Status: resp.StatusCode, DurationMs: time.Since(started).Milliseconds(), Stream: false,
 				PromptTokens: usage["prompt_tokens"], CompletionTokens: usage["completion_tokens"],
 			})
@@ -98,7 +99,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	}
 	s.record(LogEntry{
 		Time: started.Unix(), Path: "/v1/messages", Model: requestedModel, KeyID: apiKeyID(r),
-		Account: acct.ID, Status: resp.StatusCode,
+		Account: acct.ID, ServedModel: modelFallback(conv, upstreamModel), Status: resp.StatusCode,
 		DurationMs: time.Since(started).Milliseconds(), Stream: stream,
 	})
 }

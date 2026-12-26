@@ -261,13 +261,13 @@ func (s *Server) upstreamCall(conv *conversation, model string, fn func(acct *st
 		}
 		resp, err := fn(acct, model)
 		if err == nil {
-			return s.upstreamSuccess(conv, acct, resp, release), acct, nil
+			return s.upstreamSuccess(conv, acct, resp, release, model), acct, nil
 		}
 		// free 日额度用尽但账号目录里有 ergo（凭证额度）：同一账号换 ergo 重试同一请求。
 		if he, isHTTP := err.(*freecode.HTTPError); isHTTP && he.Code == "model_user_daily_budget_exhausted" && model == "free" && s.accountHasModel(acct, "ergo") {
 			if resp2, err2 := fn(acct, "ergo"); err2 == nil {
 				s.noteErgoFallback(acct.ID)
-				return s.upstreamSuccess(conv, acct, resp2, release), acct, nil
+				return s.upstreamSuccess(conv, acct, resp2, release, "ergo"), acct, nil
 			} else {
 				err = err2
 			}
