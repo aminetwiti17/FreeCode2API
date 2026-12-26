@@ -225,13 +225,20 @@ func nodePlatform() string {
 	return runtime.GOOS
 }
 
+// shellName 返回指纹快照里的 runtime.shell。
+//
+// 非 Windows 固定 "bash"：$SHELL 随启动方式变化（nohup/systemd/交互），会让
+// 同一台机器每次重启都变成一台新设备（实测 fingerprint 会变）。
 func shellName() string {
-	sh := os.Getenv("SHELL")
-	if sh == "" {
-		sh = os.Getenv("ComSpec")
+	if runtime.GOOS != "windows" {
+		return "bash"
 	}
+	sh := os.Getenv("ComSpec")
 	if sh == "" {
 		sh = os.Getenv("COMSPEC")
+	}
+	if sh == "" {
+		sh = os.Getenv("SHELL")
 	}
 	if sh == "" {
 		return ""

@@ -3,6 +3,7 @@ package freecode
 import (
 	"encoding/base64"
 	"encoding/json"
+	"net/http"
 	"testing"
 	"time"
 )
@@ -101,5 +102,28 @@ func TestInvalidJWKRejected(t *testing.T) {
 	}
 	if _, err := bad.Proof("GET", "https://x", "", time.Now()); err == nil {
 		t.Fatal("非法 JWK 不应能生成 proof")
+	}
+}
+
+func TestParseRetryAfter(t *testing.T) {
+	cases := []struct {
+		in   string
+		want time.Duration
+	}{
+		{"", 0},
+		{"30", 30 * time.Second},
+		{"0", 0},
+		{"-5", 0},
+		{"99999", 5 * time.Minute},
+		{"nonsense", 0},
+	}
+	for _, c := range cases {
+		if got := parseRetryAfter(c.in); got != c.want {
+			t.Fatalf("parseRetryAfter(%q) = %v, want %v", c.in, got, c.want)
+		}
+	}
+	when := time.Now().Add(20 * time.Second).UTC().Format(http.TimeFormat)
+	if got := parseRetryAfter(when); got <= 0 || got > 25*time.Second {
+		t.Fatalf("parseRetryAfter(HTTP-date) = %v, want ~20s", got)
 	}
 }

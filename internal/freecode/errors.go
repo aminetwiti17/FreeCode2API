@@ -3,16 +3,23 @@ package freecode
 import (
 	"fmt"
 	"io"
+	"net/http"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // HTTPError 是上游非 2xx 响应。
+//
+// RetryAfter 来自 Retry-After 头（秒或 HTTP-date），未给出时为 0。
+// 错误在传输层被构造成 *HTTPError 时就抓下来，上层拿不到 *http.Response。
 type HTTPError struct {
-	Op      string
-	Status  int
-	Body    []byte
-	Code    string
-	Message string
+	Op         string
+	Status     int
+	Body       []byte
+	Code       string
+	Message    string
+	RetryAfter time.Duration
 }
 
 func (e *HTTPError) Error() string {
@@ -71,6 +78,29 @@ func (e *HTTPError) Retryable() bool {
 
 func readAllLimited(r io.Reader, limit int64) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(r, limit))
+}
+
+// parseRetryAfter 解析 Retry-After（秒数或 HTTP-date），夹到 5 分钟；无法解析返回 0。
+func parseRetryAfter(raw string) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	var d time.Duration
+	if secs, err := strconv.Atoi(raw); err == nil {
+		d = time.Duration(secs) * time.Second
+	} else if t, err := http.ParseTime(raw); err == nil {
+		d = time.Until(t)
+	} else {
+		return 0
+	}
+	if d <= 0 {
+		return 0
+	}
+	if d > 5*time.Minute {
+		d = 5 * time.Minute
+	}
+	return d
 }
 
 func urlQueryEscape(s string) string {

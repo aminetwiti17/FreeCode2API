@@ -6,7 +6,6 @@ import (
 	"errors"
 	"log"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 
@@ -198,7 +197,11 @@ func (s *Server) upstreamCall(fn func(acct *store.Account) (*http.Response, erro
 				return true
 			})
 		case httpErr.Retryable():
-			s.Pool.Cooldown(acct.ID, retryAfterDuration(resp, 45*time.Second), httpErr.Error())
+			cooldown := httpErr.RetryAfter
+			if cooldown <= 0 {
+				cooldown = 45 * time.Second
+			}
+			s.Pool.Cooldown(acct.ID, cooldown, httpErr.Error())
 			s.Pool.Note(acct.ID, httpErr.Error())
 			_ = s.Store.UpdateAccount(acct.ID, func(a *store.Account) bool {
 				if a.LastError == httpErr.Error() {
@@ -255,25 +258,6 @@ func isExitLevelForbidden(e *freecode.HTTPError) bool {
 	}
 	// 未知 403：先按出口问题处理（宁可换出口，也不误封可用账号）。
 	return e.Code != "social_login_required"
-}
-
-func retryAfterDuration(resp *http.Response, fallback time.Duration) time.Duration {
-	if resp == nil {
-		return fallback
-	}
-	raw := strings.TrimSpace(resp.Header.Get("Retry-After"))
-	if raw == "" {
-		return fallback
-	}
-	var secs int
-	if _, err := fmtSscan(raw, &secs); err != nil || secs <= 0 {
-		return fallback
-	}
-	d := time.Duration(secs) * time.Second
-	if d > 5*time.Minute {
-		d = 5 * time.Minute
-	}
-	return d
 }
 
 // --- 通用响应工具 ---

@@ -240,7 +240,9 @@ func (c *Client) exchange(ctx context.Context, cred *Credential, form map[string
 	defer resp.Body.Close()
 	body, _ := readAllLimited(resp.Body, 1<<20)
 	if resp.StatusCode/100 != 2 {
-		return nil, newHTTPError("token 兑换", resp.StatusCode, body)
+		herr := newHTTPError("token 兑换", resp.StatusCode, body)
+		herr.RetryAfter = parseRetryAfter(resp.Header.Get("Retry-After"))
+		return nil, herr
 	}
 	var out struct {
 		AccessToken  string `json:"access_token"`
@@ -370,7 +372,9 @@ func (c *Client) roundTrip(ctx context.Context, cred *Credential, method, origin
 		}
 		raw, _ := readAllLimited(resp.Body, 1<<20)
 		resp.Body.Close()
-		return nil, newHTTPError("上游请求", resp.StatusCode, raw)
+		herr := newHTTPError("上游请求", resp.StatusCode, raw)
+		herr.RetryAfter = parseRetryAfter(resp.Header.Get("Retry-After"))
+		return nil, herr
 	}
 	return nil, fmt.Errorf("上游连接失败: %w", lastErr)
 }
