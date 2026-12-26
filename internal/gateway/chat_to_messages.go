@@ -41,8 +41,16 @@ func ChatToMessages(body map[string]any, upstreamModel string, defaultMaxTokens 
 	if stream, ok := body["stream"].(bool); ok && stream {
 		out["stream"] = true
 	}
-	// shortcut: reasoning_effort / thinking 不翻译（上游 Anthropic 协议的 thinking
-	// 预算需要客户端显式给出），需要时在这里映射成 thinking{budget_tokens}。
+	// thinking / reasoning_effort → Anthropic thinking 块。
+	// Claude Code 之类会给 thinking:{type:enabled,budget_tokens}；OpenAI 侧只给 reasoning_effort。
+	if mapped := anthropicThinking(body); mapped != nil {
+		// Anthropic 要求 budget_tokens < max_tokens，不够就把 max_tokens 抬上去。
+		if budget, ok := mapped["budget_tokens"].(int); ok && maxTokens <= budget {
+			maxTokens = budget + 1024
+			out["max_tokens"] = maxTokens
+		}
+		out["thinking"] = mapped
+	}
 
 	var systemBlocks []any
 	var messages []map[string]any
@@ -161,7 +169,11 @@ func textBlocks(raw any) []any {
 			}
 			if t := GetString(m, "type"); t == "text" || t == "input_text" || t == "" {
 				if text := GetString(m, "text"); text != "" {
-					out = append(out, map[string]any{"type": "text", "text": text})
+					block := map[string]any{"type": "text", "text": text}
+					if cc := m["cache_control"]; cc != nil {
+						block["cache_control"] = cc // 透传：上游支持 prompt cache 断点
+					}
+					out = append(out, block)
 				}
 			}
 		}
@@ -185,7 +197,11 @@ func userBlocks(raw any) []any {
 		switch GetString(m, "type") {
 		case "text", "input_text", "":
 			if text := GetString(m, "text"); text != "" {
-				out = append(out, map[string]any{"type": "text", "text": text})
+				block := map[string]any{"type": "text", "text": text}
+				if cc := m["cache_control"]; cc != nil {
+					block["cache_control"] = cc
+				}
+				out = append(out, block)
 			}
 		case "image_url":
 			url := GetString(m, "image_url")
@@ -337,4 +353,38 @@ func randomToken(n int) string {
 		raw[i] = alphabet[int(c)%len(alphabet)]
 	}
 	return string(raw)
+}
+
+// anthropicThinking 把客户端的 thinking / reasoning_effort 映射成 Anthropic thinking 配置。
+//
+//   - 客户端直接给 thinking:{budget_tokens} 或 Anthropic 形状 → 原样用；
+//   - OpenAI 的 reasoning_effort: minimal|low|medium|high|xhigh → 预算 1024/2048/4096/8192/16384；
+//   - 预算必须小于 max_tokens（Anthropic 要求），超了就把 max_tokens 抬上去。
+func anthropicThinking(body map[string]any) map[string]any {
+	if raw, ok := body["thinking"].(map[string]any); ok && raw != nil {
+		if t := GetString(raw, "type"); t == "enabled" || t == "disabled" {
+			if t == "disabled" {
+				return nil
+			}
+			if budget, ok := GetFloat(raw, "budget_tokens"); ok && budget > 0 {
+				return map[string]any{"type": "enabled", "budget_tokens": int(budget)}
+			}
+			return map[string]any{"type": "enabled", "budget_tokens": 4096}
+		}
+	}
+	effort := strings.ToLower(strings.TrimSpace(GetString(body, "reasoning_effort")))
+	if effort == "" {
+		return nil
+	}
+	if effort == "none" {
+		return nil
+	}
+	budgets := map[string]int{
+		"minimal": 1024, "low": 2048, "medium": 4096, "high": 8192, "xhigh": 16384,
+	}
+	budget, ok := budgets[effort]
+	if !ok {
+		return nil
+	}
+	return map[string]any{"type": "enabled", "budget_tokens": budget}
 }

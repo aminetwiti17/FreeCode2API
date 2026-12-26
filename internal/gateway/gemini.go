@@ -331,12 +331,15 @@ type GeminiStreamWriter struct {
 	prompt  int
 	cand    int
 	finish  string
+	// 流式 functionCall 的 name 与参数缓冲（input_json_delta 攒齐了再发一个完整对象）。
+	toolName map[int]string
+	toolArgs map[int]*strings.Builder
 }
 
 // StreamGeminiFromMessages 消费 Anthropic SSE 并写出 Gemini SSE 事件。
 // 返回的 writer 里有本次流的 usage（Usage）。
 func StreamGeminiFromMessages(w io.Writer, flush func(), r io.Reader, model string) (*GeminiStreamWriter, error) {
-	sw := &GeminiStreamWriter{W: w, Flush: flush, Model: model, toolIdx: map[int]int{}}
+	sw := &GeminiStreamWriter{W: w, Flush: flush, Model: model, toolIdx: map[int]int{}, toolName: map[int]string{}, toolArgs: map[int]*strings.Builder{}}
 	reader := bufio.NewReaderSize(r, 64*1024)
 	sse := newSSEReader(func() (string, error) { return reader.ReadString('\n') })
 	for {
@@ -388,22 +391,43 @@ func (s *GeminiStreamWriter) Handle(payload map[string]any) error {
 				return s.writeGemini(map[string]any{"role": "model", "parts": []any{map[string]any{"text": text}}}, "")
 			}
 		case "input_json_delta":
-			// Gemini 的 functionCall 是整块给出（args 为对象），流式里攒不齐就只给空对象，
-			// 调用方要看完整参数应使用非流式接口。
-			// shortcut: 流式 functionCall 参数不完整（仅名字），需要完整参数时用 generateContent。
+			// 攒参数：content_block_stop 时一次性发出完整 functionCall。
+			index := intOf(payload, "index")
+			if buf := s.toolArgs[index]; buf != nil {
+				buf.WriteString(GetString(delta, "partial_json"))
+			}
 			return nil
 		}
 	case "content_block_start":
 		block := GetMap(payload, "content_block")
 		if block != nil && GetString(block, "type") == "tool_use" {
-			args := block["input"]
-			if args == nil {
+			// 先记下名字，等 input_json_delta 攒齐后在 content_block_stop 发一个完整 functionCall。
+			index := intOf(payload, "index")
+			s.toolName[index] = GetString(block, "name")
+			s.toolArgs[index] = &strings.Builder{}
+			if args, ok := block["input"].(map[string]any); ok && len(args) > 0 {
+				if raw, err := json.Marshal(args); err == nil {
+					s.toolArgs[index].Write(raw)
+				}
+			}
+		}
+	case "content_block_stop":
+		index := intOf(payload, "index")
+		name, ok := s.toolName[index]
+		if !ok {
+			return nil
+		}
+		args := map[string]any{}
+		if buf := s.toolArgs[index]; buf != nil && buf.Len() > 0 {
+			if err := json.Unmarshal([]byte(buf.String()), &args); err != nil {
 				args = map[string]any{}
 			}
-			return s.writeGemini(map[string]any{"role": "model", "parts": []any{map[string]any{
-				"functionCall": map[string]any{"name": GetString(block, "name"), "args": args},
-			}}}, "")
 		}
+		delete(s.toolName, index)
+		delete(s.toolArgs, index)
+		return s.writeGemini(map[string]any{"role": "model", "parts": []any{map[string]any{
+			"functionCall": map[string]any{"name": name, "args": args},
+		}}}, "")
 	case "message_delta":
 		if delta := GetMap(payload, "delta"); delta != nil {
 			if reason := GetString(delta, "stop_reason"); reason != "" {

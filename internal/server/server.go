@@ -145,6 +145,7 @@ func (s *Server) Handler() http.Handler {
 	// 数据面
 	mux.HandleFunc("/v1/models", s.withAuth(s.handleModels))
 	mux.HandleFunc("/v1/messages", s.withAuth(s.handleAnthropicMessages))
+	mux.HandleFunc("/v1/messages/count_tokens", s.withAuth(s.handleCountTokens))
 	mux.HandleFunc("/v1/chat/completions", s.withAuth(s.handleChatCompletions))
 	mux.HandleFunc("/v1beta/models", s.withAuth(s.handleGeminiModels))
 	mux.HandleFunc("/v1beta/models/", s.withAuth(s.handleGeminiModel))

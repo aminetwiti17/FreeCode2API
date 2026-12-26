@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"freecode2api/internal/freecode"
+	"freecode2api/internal/gateway"
 	"freecode2api/internal/store"
 )
 
@@ -234,4 +235,28 @@ func (s *Server) logFailure(path, model string, acct *store.Account, err error, 
 	}
 	s.record(entry)
 	logServerError(path + " 请求失败: " + err.Error())
+}
+
+// handleCountTokens 是 POST /v1/messages/count_tokens。
+// 上游没有 count 接口：本地按字符粗估（Claude Code 的 /compact 等需要这个数）。
+func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeAnthropicErr(w, http.StatusMethodNotAllowed, "仅支持 POST", "invalid_request_error")
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBody+1))
+	if err != nil {
+		writeAnthropicErr(w, http.StatusBadRequest, "请求体读取失败", "invalid_request_error")
+		return
+	}
+	if len(body) > maxRequestBody {
+		writeAnthropicErr(w, http.StatusRequestEntityTooLarge, "请求体超过 16 MiB 上限", "invalid_request_error")
+		return
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(body, &payload); err != nil {
+		writeAnthropicErr(w, http.StatusBadRequest, "请求体不是合法 JSON："+err.Error(), "invalid_request_error")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"input_tokens": gateway.EstimateTokens(payload)})
 }
