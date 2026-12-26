@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"freecode2api/internal/freecode"
 	"freecode2api/internal/store"
 )
 
@@ -15,10 +16,41 @@ import (
 // 但它可能有一张 Ergo 凭证（账号目录里会出现 ergo 模型）。这种时候同一账号换
 // ergo 重试同一请求，账号就还能继续服务，不用等额度重置。
 
-// modelCapability 缓存一个账号的模型目录（id → label）。
+// modelCapability 缓存一个账号的模型目录（id → label），以及有有效期的模型
+// （Ergo 凭证带 expiresAt：过期后不该再把 ergo 当可用）。
 type modelCapability struct {
-	models  map[string]string
-	expires time.Time
+	models       map[string]string
+	modelExpires map[string]time.Time
+	expires      time.Time
+}
+
+// has 报告当前该账号能不能用这个模型（目录缓存未过期 + 模型本身没过期）。
+func (c *modelCapability) has(model string, now time.Time) bool {
+	if c == nil || !now.Before(c.expires) {
+		return false
+	}
+	if _, ok := c.models[model]; !ok {
+		return false
+	}
+	if exp, ok := c.modelExpires[model]; ok && !now.Before(exp) {
+		return false
+	}
+	return true
+}
+
+// capabilityFromCatalog 把上游目录转成缓存条目（含凭证过期时间）。
+func capabilityFromCatalog(catalog *freecode.Catalog) *modelCapability {
+	models := make(map[string]string, len(catalog.Models))
+	for _, m := range catalog.Models {
+		models[m.ID] = m.Label
+	}
+	c := &modelCapability{models: models, expires: time.Now().Add(capabilityCacheTTL)}
+	if v := catalog.ErgoVoucher; v != nil && v.ActiveVoucher != nil && v.ActiveVoucher.ExpiresAt != "" {
+		if t, err := time.Parse(time.RFC3339, v.ActiveVoucher.ExpiresAt); err == nil {
+			c.modelExpires = map[string]time.Time{"ergo": t}
+		}
+	}
+	return c
 }
 
 // capabilityCacheTTL 是模型目录缓存的时长（目录变化是分钟级的）。
@@ -52,7 +84,7 @@ func (s *Server) accountHasModel(acct *store.Account, model string) bool {
 	now := time.Now()
 	s.capMu.Lock()
 	if c := s.capabilities[acct.ID]; c != nil && now.Before(c.expires) {
-		_, has := c.models[model]
+		has := c.has(model, now)
 		s.capMu.Unlock()
 		return has
 	}
@@ -64,18 +96,14 @@ func (s *Server) accountHasModel(acct *store.Account, model string) bool {
 	if err != nil {
 		return false
 	}
-	models := make(map[string]string, len(catalog.Models))
-	for _, m := range catalog.Models {
-		models[m.ID] = m.Label
-	}
+	c := capabilityFromCatalog(catalog)
 	s.capMu.Lock()
 	if s.capabilities == nil {
 		s.capabilities = map[string]*modelCapability{}
 	}
-	s.capabilities[acct.ID] = &modelCapability{models: models, expires: now.Add(capabilityCacheTTL)}
+	s.capabilities[acct.ID] = c
 	s.capMu.Unlock()
-	_, ok := models[model]
-	return ok
+	return c.has(model, now)
 }
 
 // noteErgoFallback 记一次 ergo 回退（指标用）。
@@ -125,8 +153,8 @@ func (s *Server) refreshCapabilities(ctx context.Context) {
 		pending = append(pending, a)
 	}
 	type fetched struct {
-		id     string
-		models map[string]string
+		id  string
+		cap *modelCapability
 	}
 	results := make(chan fetched, len(pending))
 	sem := make(chan struct{}, 4)
@@ -141,11 +169,7 @@ func (s *Server) refreshCapabilities(ctx context.Context) {
 				results <- fetched{}
 				return
 			}
-			models := make(map[string]string, len(catalog.Models))
-			for _, m := range catalog.Models {
-				models[m.ID] = m.Label
-			}
-			results <- fetched{id: acct.ID, models: models}
+			results <- fetched{id: acct.ID, cap: capabilityFromCatalog(catalog)}
 		}(a)
 	}
 	// 只在主 goroutine 写缓存。
@@ -159,7 +183,7 @@ func (s *Server) refreshCapabilities(ctx context.Context) {
 			if s.capabilities == nil {
 				s.capabilities = map[string]*modelCapability{}
 			}
-			s.capabilities[r.id] = &modelCapability{models: r.models, expires: time.Now().Add(capabilityCacheTTL)}
+			s.capabilities[r.id] = r.cap
 			s.capMu.Unlock()
 		case <-ctx.Done():
 			return
@@ -170,13 +194,17 @@ func (s *Server) refreshCapabilities(ctx context.Context) {
 // modelsFromAccounts 汇总所有账号目录里出现过的模型（id → label）。
 func (s *Server) modelsFromAccounts() map[string]string {
 	out := map[string]string{}
+	now := time.Now()
 	s.capMu.Lock()
 	defer s.capMu.Unlock()
 	for _, c := range s.capabilities {
-		if c == nil {
+		if c == nil || !now.Before(c.expires) {
 			continue
 		}
 		for id, label := range c.models {
+			if exp, ok := c.modelExpires[id]; ok && !now.Before(exp) {
+				continue
+			}
 			if _, seen := out[id]; !seen || out[id] == "" {
 				out[id] = label
 			}
@@ -217,10 +245,15 @@ func (s *Server) modelIsGlobal(model string) bool {
 func (s *Server) accountServesModel(accountID, model string) bool {
 	s.capMu.Lock()
 	defer s.capMu.Unlock()
-	c := s.capabilities[accountID]
-	if c == nil || !time.Now().Before(c.expires) {
-		return false
+	return s.capabilities[accountID].has(model, time.Now())
+}
+
+// forgetAccountModel 把某个模型从该账号的目录缓存里去掉（上游说该账号没这个模型 /
+// 凭证已过期时调用）。下次目录缓存过期（10 分钟）重新拉上游会再带回来。
+func (s *Server) forgetAccountModel(accountID, model string) {
+	s.capMu.Lock()
+	defer s.capMu.Unlock()
+	if c := s.capabilities[accountID]; c != nil {
+		delete(c.models, model)
 	}
-	_, ok := c.models[model]
-	return ok
 }

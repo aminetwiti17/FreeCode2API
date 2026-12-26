@@ -38,6 +38,7 @@ type fakeUpstream struct {
 	dailyBudgetExhausted bool
 	ergoAvailable        bool
 	ergoExhausted        bool // ergo 也 429（模拟凭证到期）
+	modelUnavailable     bool // 非 free 模型返回 403 unsupported_model_route（模拟账号没有该模型）
 	// convIDs / convCreated 记录推理请求带的会话标识（测试会话亲和）。
 	convIDs     []string
 	convCreated []string
@@ -71,6 +72,13 @@ func (f *fakeUpstream) budgetExhausted(model any) bool {
 		return true
 	}
 	return f.ergoExhausted && model == "ergo"
+}
+
+// isModelUnavailable 报告非 free 模型是否返回 403 unsupported_model_route。
+func (f *fakeUpstream) isModelUnavailable(model any) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.modelUnavailable && model != "free"
 }
 
 func (f *fakeUpstream) handler() http.Handler {
@@ -156,6 +164,12 @@ func (f *fakeUpstream) handler() http.Handler {
 			w.Header().Set("content-type", "application/json")
 			w.WriteHeader(429)
 			_, _ = w.Write([]byte(`{"code":"model_user_daily_budget_exhausted","message":"You've used your daily allowance. It resets in 9h 26m."}`))
+			return
+		}
+		if f.isModelUnavailable(payload["model"]) {
+			w.Header().Set("content-type", "application/json")
+			w.WriteHeader(403)
+			_, _ = w.Write([]byte(`{"code":"unsupported_model_route","message":"model not served here"}`))
 			return
 		}
 		if code := f.forbid(); code != "" {
@@ -1767,5 +1781,98 @@ func TestModelUnavailableSwitchesAccountWithoutCooldown(t *testing.T) {
 	}
 	if isExitLevelForbidden(&freecode.HTTPError{Status: http.StatusForbidden, Code: "unsupported_model_route"}) {
 		t.Fatal("模型不可用不应再按出口问题处理（不能冷却出口）")
+	}
+}
+
+// 模型不可用（403 unsupported_model_route）不消耗换号次数：5 个账号都会试到，不是 4 个就停。
+func TestModelUnavailableDoesNotConsumeAttempts(t *testing.T) {
+	h := newHarness(t, 5)
+	h.upstream.mu.Lock()
+	h.upstream.modelUnavailable = true
+	h.upstream.mu.Unlock()
+
+	resp := h.do(t, http.MethodPost, "/v1/chat/completions",
+		`{"model":"ergo","messages":[{"role":"user","content":"hi"}]}`)
+	resp.Body.Close()
+	if resp.StatusCode == 200 {
+		t.Fatal("应失败（所有账号都没 ergo）")
+	}
+	h.upstream.mu.Lock()
+	calls := h.upstream.infCalls
+	h.upstream.mu.Unlock()
+	if calls != 5 {
+		t.Fatalf("模型不可用不应消耗换号次数：应尝试 5 个账号，实际 %d 次", calls)
+	}
+}
+
+// 上游说账号没有 ergo（403）→ 从该账号的能力缓存里去掉 ergo，/v1/models 不再列出。
+func TestModelUnavailableForgetsErgoFromModels(t *testing.T) {
+	h := newHarness(t, 1)
+	acct := h.store.Accounts()[0]
+	if err := h.store.SaveModels(store.ModelsCache{
+		Models:       []freecode.CatalogModel{{ID: "free", Label: "DeepSeek"}},
+		DefaultModel: "free",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.srv.capMu.Lock()
+	h.srv.capabilities = map[string]*modelCapability{
+		acct.ID: {models: map[string]string{"free": "DeepSeek", "ergo": "Ergo"}, expires: time.Now().Add(time.Hour)},
+	}
+	h.srv.capMu.Unlock()
+	h.upstream.mu.Lock()
+	h.upstream.modelUnavailable = true
+	h.upstream.mu.Unlock()
+
+	resp := h.do(t, http.MethodPost, "/v1/chat/completions",
+		`{"model":"ergo","messages":[{"role":"user","content":"hi"}]}`)
+	resp.Body.Close()
+
+	if !h.srv.accountServesModel(acct.ID, "free") {
+		t.Fatal("不该把 free 也删掉")
+	}
+	if h.srv.accountServesModel(acct.ID, "ergo") {
+		t.Fatal("模型不可用后应把 ergo 从该账号缓存去掉")
+	}
+	mresp := h.do(t, http.MethodGet, "/v1/models", "")
+	body := readBody(t, mresp)
+	mresp.Body.Close()
+	if strings.Contains(body, `"id":"ergo"`) {
+		t.Fatalf("凭证过期后 /v1/models 不应再列出 ergo: %s", body)
+	}
+}
+
+// Ergo 凭证过期后：该账号不再算有 ergo，/v1/models 也不再列出它。
+func TestErgoVoucherExpiryHidesModel(t *testing.T) {
+	h := newHarness(t, 1)
+	acct := h.store.Accounts()[0]
+	if err := h.store.SaveModels(store.ModelsCache{
+		Models:       []freecode.CatalogModel{{ID: "free", Label: "DeepSeek"}},
+		DefaultModel: "free",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// 直接注入一个「ergo 凭证已过期」的账号目录缓存
+	h.srv.capMu.Lock()
+	h.srv.capabilities = map[string]*modelCapability{
+		acct.ID: {
+			models:       map[string]string{"free": "DeepSeek", "ergo": "Ergo"},
+			modelExpires: map[string]time.Time{"ergo": time.Now().Add(-time.Minute)},
+			expires:      time.Now().Add(time.Hour),
+		},
+	}
+	h.srv.capMu.Unlock()
+
+	if h.srv.accountServesModel(acct.ID, "ergo") {
+		t.Fatal("凭证已过期的 ergo 不应算账号可用模型")
+	}
+	if !h.srv.accountServesModel(acct.ID, "free") {
+		t.Fatal("free 不受凭证过期影响")
+	}
+	mresp := h.do(t, http.MethodGet, "/v1/models", "")
+	body := readBody(t, mresp)
+	mresp.Body.Close()
+	if strings.Contains(body, `"id":"ergo"`) {
+		t.Fatalf("凭证过期后 /v1/models 不应列出 ergo: %s", body)
 	}
 }

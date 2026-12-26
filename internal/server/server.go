@@ -286,6 +286,10 @@ func (s *Server) upstreamCall(conv *conversation, model string, fn func(acct *st
 				if conv != nil {
 					conv.FallbackFailed = true
 				}
+				// 凭证可能已过期/用尽：把 ergo 从该账号的目录缓存里去掉（/v1/models 不再展示它）。
+				if he2, isHTTP2 := err2.(*freecode.HTTPError); isHTTP2 && (isModelUnavailable(he2) || he2.Code == "model_user_daily_budget_exhausted") {
+					s.forgetAccountModel(acct.ID, "ergo")
+				}
 				err = err2
 			}
 		}
@@ -327,6 +331,11 @@ func (s *Server) upstreamCall(conv *conversation, model string, fn func(acct *st
 		case isModelUnavailable(httpErr):
 			// 这个账号没有该模型（例如没有 ergo 凭证）：换个账号试，不冷却出口也不封号。
 			s.Pool.Note(acct.ID, httpErr.Error())
+			// 把该模型从账号目录缓存里去掉（/v1/models 不再展示这个账号没有的模型）。
+			s.forgetAccountModel(acct.ID, model)
+			// 不计入换号次数上限：一个账号没有这个模型，不消耗重试预算；
+			// excluded 保证不会死循环（全部账号试完就停）。
+			attempt--
 		case isExitLevelForbidden(httpErr):
 			// 出口 IP 被上游判为 VPN / 路由不支持：坏的是出口，不是账号。
 			// 冷却这条出口并换号，账号保持可用（换条出口就行）。
