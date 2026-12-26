@@ -122,11 +122,11 @@ altr go exec <机器> -- 'chmod +x /root/freecode2api && FREECODE2API_HOST=0.0.0
 | POST | `/v1beta/models/{model}:streamGenerateContent` | Gemini 协议流式（`?alt=sse`，SSE `data:` 分块） |
 | GET | `/healthz` | 存活与可用账号数 |
 | GET | `/` `/admin` | 内嵌控制台 |
-| GET | `/api/status` | 版本 / 指纹质量 / 账号 / 模型 / 密钥数 |
+| GET | `/api/status` | 版本 / 指纹质量 / 账号 / 模型 / 密钥数 / `clientUpdateRequired`（上游报过版本过旧） |
 | POST | `/api/accounts/device` | 开始设备登录（返回 `userCode` 与浏览器链接） |
 | GET | `/api/accounts/device/{id}` | 轮询兑换进度（`pending` / `ok` / `error`） |
 | POST | `/api/accounts/desktop-import` | 导入桌面端 `session.json`（明文 `fcv3:` 记录） |
-| GET/DELETE/PATCH | `/api/accounts[/{id}]` | 列表 / 删除 / 停用·启用·解封 |
+| GET/DELETE/PATCH | `/api/accounts[/{id}]` | 列表 / 删除 / 停用·启用·解封 / 绑出口 / 设备盐（`{"deviceSalt":"random"}` 开、`""` 关） |
 | GET/POST/DELETE | `/api/keys[/{id}]` | 下游密钥管理 |
 | POST | `/api/models/refresh` | 立即刷新模型目录 |
 | GET | `/api/logs` | 最近 200 条请求日志 |
@@ -134,8 +134,8 @@ altr go exec <机器> -- 'chmod +x /root/freecode2api && FREECODE2API_HOST=0.0.0
 | POST | `/api/proxies/assign` | 给未绑定的账号按池轮询分配出口（`{"override":true}` 覆盖已有绑定） |
 | POST | `/api/proxies/check` | 预检全部出口（`{"force":true}` 绕过 10 分钟缓存） |
 
-上游模型 ID：`free`（默认，DeepSeek 4.1 Flash 12-14）、`gemini-neon`（Gemini Helium），
-以及账号目录里出现的 `muse-ember` / `gpt-astra` / `ergo`。
+上游模型 ID：当前目录只给了 `free`（默认，DeepSeek 4.1 Flash 12-14）与 `gemini-neon`（Gemini Helium）；
+`muse-ember` / `gpt-astra` / `ergo` 是桌面端已知模型名，账号目录里出现时也能透传。
 请求体里写 `free` 或 `freecode/free` 均可（前缀会被剥离）。
 
 ## Gemini 协议面（/v1beta）
@@ -172,7 +172,24 @@ altr go exec <机器> -- 'chmod +x /root/freecode2api && FREECODE2API_HOST=0.0.0
   不会把账号本身标黑。
 - **预检**：`POST /api/proxies/check` 对全部出口发 CONNECT（http/https）或 SOCKS5 握手（socks5），
   结果缓存 10 分钟、并发预检合并成一次拨号；`force: true` 强制重探。
+- **死出口不分配**：已经失败过的出口（如被判 `vpn_blocked`）不再分给新账号，控制台视图标 `retired`；
+  池里只剩死出口时宁可不分（账号走默认出口）。
 - 没有配置代理池时，请求走 Go 默认出口（若设了 `HTTPS_PROXY` 等环境变量则走它）。
+
+## 设备指纹（按账号派生）
+
+上游按**设备**限流（`429 model_device_rate_limited`）：所有账号共用一份主机指纹时，
+一个桶满了整池一起挂（线上实测：五个账号不同出口同一秒全部 429）。所以每个账号可以
+持有一份派生的设备指纹：
+
+- `PATCH /api/accounts/{id}` `{"deviceSalt":"random"}` → 给该账号生成并落盘一个盐；
+  `{"deviceSalt":""}` → 回到主机指纹。列表里 `deviceSalt: true` 表示已配。
+- 派生方式（`freecode.DetectIdentityFor`）：本机快照的 `machineId` / `system.uuid`
+  变成 `HMAC(原值, 盐)` 派生的合法 UUID（保住 `quality=strong`），`hostname` 加 6 位盐后缀；
+  cpu / mac / os 仍是本机真实值。盐持久化在状态文件里，同一账号重启后仍是同一台设备。
+- 新设备第一次推理会吃一次 `403 device_verification_required`，`client.send` 会自动
+  `get-session` 登记再重试，不需要人工干预。
+- 非 Windows 的 `runtime.shell` 固定 `bash`：`$SHELL` 随启动方式变，会让每次重启都变成一台新设备。
 
 ## 鉴权约定
 
@@ -191,7 +208,7 @@ altr go exec <机器> -- 'chmod +x /root/freecode2api && FREECODE2API_HOST=0.0.0
 | `FREECODE2API_PORT` / `-port` | `10088` | 监听端口 |
 | `FREECODE2API_DATA_PATH` / `-data` | 可执行文件同目录 `freecode2api-data.json` | 状态文件 |
 | `FREECODE2API_ADMIN_PASSWORD` / `-admin-password` | 空 | 管理口令 |
-| `FREECODE2API_CLIENT_VERSION` | `0.1.0-rc.2035` | 发给上游的 `x-freecode-version` / User-Agent 版本号 |
+| `FREECODE2API_CLIENT_VERSION` | `0.1.0-rc.2037` | 发给上游的 `x-freecode-version` / User-Agent 版本号 |
 | `FREECODE2API_AUTH_URL` | `https://auth.freecode.sh` | 授权服务地址 |
 | `FREECODE2API_API_URL` | `https://api.freecode.sh` | 业务 API 地址 |
 | `FREECODE2API_PROXIES` | 空 | 出口代理池（换行/逗号分隔；支持 `http://`、`https://`、`socks5://`、`socks5h://`，也接受裸 `host:port`） |
@@ -249,7 +266,8 @@ internal/server     HTTP 路由、鉴权、管理接口、内嵌控制台（web/
 - `/v1/responses`（OpenAI Responses 协议）未实现。
 - `reasoning_effort` / `thinking` 不翻译（Anthropic 的 thinking 预算需显式给出）。
 - 桌面端 Windows 加密凭据（DPAPI / electron-safe-storage）不解密，导入只支持明文 `fcv3:` 记录。
-- 流式请求的 token 用量不进日志（只有非流式会解析 usage）；`stream_options.include_usage` 由上游 `message_delta` 提供。
+- 流式请求的用量现在会入日志（OpenAI/Gemini 走 writer 的 `Usage()`，Anthropic 透传路径用 SSE 嗅探）。
+- 客户端版本号是常量 `freecode.DefaultClientVersion`：上游发新版要手动跟进；被上游拒时 `/api/status` 会标 `clientUpdateRequired`。
 - 机器指纹的 `runtime.nodeVersion` 用常量 `v22.20.0`：与桌面端指纹可能不同（各自都是合法 strong 设备），上游账号的设备列表里会各占一条。
 - `x-freecode-timezone` 在 Windows 上退化为 `UTC`（不影响鉴权）。
 

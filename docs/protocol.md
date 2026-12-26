@@ -1,6 +1,7 @@
 # 逆向与协议细节
 
-> 实测时间 2026-12-25，桌面端 `freecode` 1.0.34.60（`resources/app/package.json` version `0.1.0-rc.2035`，
+> 实测时间 2026-12-25（协议面复核 2026-12-26，上游仍接受 rc.2035/rc.2037；rc 渠道当前版 `0.1.0-rc.2037`），
+> 桌面端 `freecode` 1.0.34.60（`resources/app/package.json` version `0.1.0-rc.2035`，
 > Electron 44.9.3，引擎 `resources/engine/opencode.exe`）。所有结论都来自
 > `resources/app/local/runtime.mjs`（未压缩前的源码已内联在 bundle 里）与真实上游探测。
 
@@ -141,10 +142,10 @@ event: content_block_stop / message_delta{"delta":{"stop_reason":"end_turn"},"us
 
 | 状态 | `code` | 含义 | 网关处理 |
 | --- | --- | --- | --- |
-| 409 | `client_update_required` | 客户端版本过旧 | 直接透传，需调 `FREECODE2API_CLIENT_VERSION` |
+| 409 | `client_update_required` | 客户端版本过旧 | 直接透传，需调 `FREECODE2API_CLIENT_VERSION`；`/api/status` 会标 `clientUpdateRequired` |
 | 403 | `device_verification_required` | 设备未登记 / 指纹弱 | 先 `get-session` 登记设备再重试一次；仍失败则透传 |
 | 401 | — | access token 失效 | 刷新 token 重试一次；仍 401 则封禁该账号 |
-| 429 / 5xx | — | 限流 / 上游抖动 | 冷却该账号（`Retry-After`，默认 45s）并换号 |
+| 429 / 5xx | — | 限流 / 上游抖动 | 冷却该账号（`Retry-After`，无该头时默认 45s，上限 5 分钟）并换号 |
 | 400 / 404 / 413 | — | 请求本身不合法 | 不换号，直接透传 |
 
 ## 八、浏览器会话 cookie 为什么不能直接用
