@@ -66,6 +66,10 @@ type stateFile struct {
 	Keys          []*APIKey    `json:"keys"`
 	AdminPassword string       `json:"adminPassword,omitempty"`
 	Models        *ModelsCache `json:"models,omitempty"`
+
+	// RetiredExits 是被上游判了 IP 死刑的出口（vpn_blocked 类）。
+	// 出口健康台账是进程内的，重启就清；这份名单落盘，重启后继续不分配给新账号。
+	RetiredExits []string `json:"retiredExits,omitempty"`
 }
 
 // Store 是状态文件的读写入口。
@@ -204,6 +208,29 @@ func (s *Store) Keys() []APIKey {
 		out = append(out, *k)
 	}
 	return out
+}
+
+// RetiredExits 返回被判定为死出口的代理键（proxy.EgressKey）。
+func (s *Store) RetiredExits() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.data.RetiredExits...)
+}
+
+// RetireExit 把一条出口记入死出口名单（幂等）。
+func (s *Store) RetireExit(key string) error {
+	if key == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, v := range s.data.RetiredExits {
+		if v == key {
+			return nil
+		}
+	}
+	s.data.RetiredExits = append(s.data.RetiredExits, key)
+	return s.saveLocked()
 }
 
 // CreateKey 签发一个新密钥。

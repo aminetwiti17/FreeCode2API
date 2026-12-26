@@ -12,6 +12,7 @@ import (
 
 	"freecode2api/internal/freecode"
 	"freecode2api/internal/pool"
+	"freecode2api/internal/proxy"
 	"freecode2api/internal/store"
 )
 
@@ -79,6 +80,10 @@ func New(cfg Config) *Server {
 		if n := s.proxies.assignMissing(s.Store, false); n > 0 {
 			log.Printf("为 %d 个存量账号分配了出口", n)
 		}
+	}
+	// 已判定为死出口的代理（vpn_blocked 类）重启后继续不分配。
+	for _, key := range s.Store.RetiredExits() {
+		s.proxies.health.ReportError(key, errors.New("死出口（已判定）"))
 	}
 	s.Client.OnRefresh = func(accountID, refreshToken, _ string, _ time.Time) {
 		_ = s.Store.UpdateAccount(accountID, func(a *store.Account) bool {
@@ -201,6 +206,10 @@ func (s *Server) upstreamCall(fn func(acct *store.Account) (*http.Response, erro
 			// 出口 IP 被上游判为 VPN / 路由不支持：坏的是出口，不是账号。
 			// 冷却这条出口并换号，账号保持可用（换条出口就行）。
 			s.proxies.report(acct.Proxy, httpErr)
+			if isDeadExit(httpErr) && acct.Proxy != "" {
+				// IP 死刑落盘：出口健康台账是进程内的，重启也不会再把这条出口分出去。
+				_ = s.Store.RetireExit(proxy.EgressKey(acct.Proxy))
+			}
 			s.Pool.Note(acct.ID, httpErr.Error())
 			_ = s.Store.UpdateAccount(acct.ID, func(a *store.Account) bool {
 				if a.LastError == httpErr.Error() {
@@ -271,6 +280,17 @@ func isExitLevelForbidden(e *freecode.HTTPError) bool {
 	}
 	// 未知 403：先按出口问题处理（宁可换出口，也不误封可用账号）。
 	return e.Code != "social_login_required"
+}
+
+// isDeadExit 判定 403 是不是「这条出口 IP 不能用了」，这类要落盘、不再分给新账号。
+//
+// 不含 device_verification_required / session_busy：那是设备或容量问题，不是出口的错。
+func isDeadExit(e *freecode.HTTPError) bool {
+	switch e.Code {
+	case "vpn_blocked", "proxy_blocked", "ip_blocked", "region_blocked", "unsupported_region":
+		return true
+	}
+	return false
 }
 
 // --- 通用响应工具 ---

@@ -172,8 +172,9 @@ altr go exec <机器> -- 'chmod +x /root/freecode2api && FREECODE2API_HOST=0.0.0
   不会把账号本身标黑。
 - **预检**：`POST /api/proxies/check` 对全部出口发 CONNECT（http/https）或 SOCKS5 握手（socks5），
   结果缓存 10 分钟、并发预检合并成一次拨号；`force: true` 强制重探。
-- **死出口不分配**：已经失败过的出口（如被判 `vpn_blocked`）不再分给新账号，控制台视图标 `retired`；
-  池里只剩死出口时宁可不分（账号走默认出口）。
+- **死出口不分配**：被上游判为 IP 死刑（`vpn_blocked` / `proxy_blocked` / `ip_blocked` /
+  `region_blocked` / `unsupported_region`）的出口落盘到状态文件 `retiredExits`，重启后也不分给新账号，
+  控制台视图标 `retired`；池里只剩死出口时宁可不分（账号走默认出口）。
 - 没有配置代理池时，请求走 Go 默认出口（若设了 `HTTPS_PROXY` 等环境变量则走它）。
 
 ## 设备指纹（按账号派生）

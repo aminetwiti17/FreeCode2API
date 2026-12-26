@@ -1068,3 +1068,30 @@ func TestCatalogRefreshBacksOffAfterFailure(t *testing.T) {
 		t.Fatalf("退避期内又打了上游：%d → %d 次", first, after)
 	}
 }
+
+// 被判 vpn_blocked 的出口要落盘，重启（重建 Server）后仍不再分配给新账号。
+func TestDeadExitRetiredAcrossRestart(t *testing.T) {
+	proxyA, _ := newRecordingProxy(t)
+	proxyB, _ := newRecordingProxy(t)
+	t.Setenv("FREECODE2API_PROXIES", proxyA+"\n"+proxyB)
+	h := newHarness(t, 1)
+	acct := h.store.Accounts()[0]
+	if err := h.store.UpdateAccount(acct.ID, func(a *store.Account) bool { a.Proxy = proxyA; return true }); err != nil {
+		t.Fatalf("绑定出口失败: %v", err)
+	}
+	h.upstream.forbidCode = "vpn_blocked"
+
+	resp := h.do(t, http.MethodPost, "/v1/chat/completions",
+		`{"model":"free","messages":[{"role":"user","content":"hi"}]}`)
+	resp.Body.Close()
+
+	if got := h.store.RetiredExits(); len(got) != 1 || got[0] != proxy.EgressKey(proxyA) {
+		t.Fatalf("死出口未落盘: %v", got)
+	}
+
+	// 重建 Server（等价于重启进程）：健康台账是空的，但死出口名单从状态文件恢复。
+	restarted := New(Config{Store: h.store, Client: h.srv.Client, Version: "test"})
+	if got := restarted.proxies.pickExit(); got != proxyB {
+		t.Fatalf("重启后 pickExit = %q，期望 %q", got, proxyB)
+	}
+}
