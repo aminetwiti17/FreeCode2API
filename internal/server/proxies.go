@@ -252,6 +252,64 @@ func (m *proxyManager) checkAll(ctx context.Context, accounts []store.Account, f
 	return rows
 }
 
+// setAccountProxy 把账号换绑到另一条出口（返回是否真的改了）。
+func (m *proxyManager) setAccountProxy(st *store.Store, accountID, entry string) bool {
+	changed := false
+	if err := st.UpdateAccount(accountID, func(a *store.Account) bool {
+		if a.Proxy == entry {
+			return false
+		}
+		a.Proxy = entry
+		changed = true
+		return true
+	}); err != nil {
+		return false
+	}
+	return changed
+}
+
+// rebindOffDeadExit 把绑在死出口上的账号换一条可用出口（返回是否换过）。
+//
+// 优先换到没被其他账号占用的出口（一条 IP 对一个账号），没有空位就退回任意非死出口；
+// 全是死出口时不动（宁可留着，不把账号绑到另一条同样会 403 的出口上）。
+func (m *proxyManager) rebindOffDeadExit(st *store.Store, accountID string) bool {
+	if !m.configured() {
+		return false
+	}
+	acct, ok := st.Account(accountID)
+	if !ok || acct.Proxy == "" {
+		return false
+	}
+	deadKey := proxy.EgressKey(acct.Proxy)
+	if m.health.Fails(deadKey) == 0 {
+		return false
+	}
+	bound := map[string]bool{}
+	for _, a := range st.Accounts() {
+		if a.ID != accountID && a.Proxy != "" {
+			bound[proxy.EgressKey(a.Proxy)] = true
+		}
+	}
+	var fallback string
+	for i := 0; i < m.pool.Len(); i++ {
+		entry := m.pool.Next()
+		key := proxy.EgressKey(entry)
+		if key == "" || key == deadKey || m.health.Fails(key) > 0 {
+			continue
+		}
+		if !bound[key] {
+			return m.setAccountProxy(st, accountID, entry)
+		}
+		if fallback == "" {
+			fallback = entry
+		}
+	}
+	if fallback == "" {
+		return false
+	}
+	return m.setAccountProxy(st, accountID, fallback)
+}
+
 // assignMissing 给还没有绑定出口的账号按池轮询分配（半径 = 池长度）。
 func (m *proxyManager) assignMissing(st *store.Store, override bool) int {
 	if !m.configured() {

@@ -175,6 +175,8 @@ altr go exec <机器> -- 'chmod +x /root/freecode2api && FREECODE2API_HOST=0.0.0
 - **死出口不分配**：被上游判为 IP 死刑（`vpn_blocked` / `proxy_blocked` / `ip_blocked` /
   `region_blocked` / `unsupported_region`）的出口落盘到状态文件 `retiredExits`，重启后也不分给新账号，
   控制台视图标 `retired`；池里只剩死出口时宁可不分（账号走默认出口）。
+- **存量账号自动换出口**：绑在死出口上的账号（当场或重启后）会换到可用出口，优先换成没被其他账号
+  占用的那条（一条 IP 对一个账号）；一条空位都没有时退回任意非死出口，全是死出口则不动。
 - 没有配置代理池时，请求走 Go 默认出口（若设了 `HTTPS_PROXY` 等环境变量则走它）。
 
 ## 设备指纹（按账号派生）

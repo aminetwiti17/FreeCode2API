@@ -75,15 +75,30 @@ func New(cfg Config) *Server {
 		}
 		return acct.DeviceSalt
 	}
+	// 已判定为死出口的代理（vpn_blocked 类）重启后继续不分配：先回灌到健康台账，
+	// 后面的 assignMissing / rebind 才会跳过它们。
+	retired := s.Store.RetiredExits()
+	for _, key := range retired {
+		s.proxies.health.ReportError(key, errors.New("死出口（已判定）"))
+	}
 	if s.proxies.configured() {
 		log.Printf("代理池已配置：%d 条出口（按账号绑定，未绑定的走默认出口）", s.proxies.pool.Len())
 		if n := s.proxies.assignMissing(s.Store, false); n > 0 {
 			log.Printf("为 %d 个存量账号分配了出口", n)
 		}
 	}
-	// 已判定为死出口的代理（vpn_blocked 类）重启后继续不分配。
-	for _, key := range s.Store.RetiredExits() {
-		s.proxies.health.ReportError(key, errors.New("死出口（已判定）"))
+	// 还绑在死出口上的存量账号换到可用出口。
+	if len(retired) > 0 {
+		n := 0
+		for _, a := range s.Store.Accounts() {
+			if s.proxies.rebindOffDeadExit(s.Store, a.ID) {
+				n++
+			}
+		}
+		if n > 0 {
+			log.Printf("为 %d 个绑在死出口上的账号换了出口", n)
+			s.proxies.prune(s.Store.Accounts())
+		}
 	}
 	s.Client.OnRefresh = func(accountID, refreshToken, _ string, _ time.Time) {
 		_ = s.Store.UpdateAccount(accountID, func(a *store.Account) bool {
@@ -209,6 +224,10 @@ func (s *Server) upstreamCall(fn func(acct *store.Account) (*http.Response, erro
 			if isDeadExit(httpErr) && acct.Proxy != "" {
 				// IP 死刑落盘：出口健康台账是进程内的，重启也不会再把这条出口分出去。
 				_ = s.Store.RetireExit(proxy.EgressKey(acct.Proxy))
+				// 顺手把绑在这条死出口上的账号换到可用出口。
+				if s.proxies.rebindOffDeadExit(s.Store, acct.ID) {
+					s.proxies.prune(s.Store.Accounts())
+				}
 			}
 			s.Pool.Note(acct.ID, httpErr.Error())
 			_ = s.Store.UpdateAccount(acct.ID, func(a *store.Account) bool {

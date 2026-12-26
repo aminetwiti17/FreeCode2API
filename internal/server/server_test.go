@@ -1095,3 +1095,56 @@ func TestDeadExitRetiredAcrossRestart(t *testing.T) {
 		t.Fatalf("重启后 pickExit = %q，期望 %q", got, proxyB)
 	}
 }
+
+// 绑在死出口上的账号要自动换到可用出口：优先换成没人用的那条。
+func TestRebindOffDeadExit(t *testing.T) {
+	proxyA, _ := newRecordingProxy(t)
+	proxyB, _ := newRecordingProxy(t)
+	proxyC, _ := newRecordingProxy(t)
+	t.Setenv("FREECODE2API_PROXIES", proxyA+"\n"+proxyB+"\n"+proxyC)
+	h := newHarness(t, 2)
+	accounts := h.store.Accounts()
+	// acc0 绑死出口 A，acc1 占着 B，C 是空位。
+	if err := h.store.UpdateAccount(accounts[0].ID, func(a *store.Account) bool { a.Proxy = proxyA; return true }); err != nil {
+		t.Fatalf("绑定失败: %v", err)
+	}
+	if err := h.store.UpdateAccount(accounts[1].ID, func(a *store.Account) bool { a.Proxy = proxyB; return true }); err != nil {
+		t.Fatalf("绑定失败: %v", err)
+	}
+	h.srv.proxies.report(proxyA, errors.New("上游请求: HTTP 403 (vpn_blocked)"))
+
+	if !h.srv.proxies.rebindOffDeadExit(h.store, accounts[0].ID) {
+		t.Fatal("绑在死出口上的账号应被换出口")
+	}
+	got, _ := h.store.Account(accounts[0].ID)
+	if got.Proxy != proxyC {
+		t.Fatalf("应换到空位 %q，实际 %q", proxyC, got.Proxy)
+	}
+	// 非死出口上的账号不该被换。
+	if h.srv.proxies.rebindOffDeadExit(h.store, accounts[1].ID) {
+		t.Fatal("健康出口上的账号不应被换出口")
+	}
+}
+
+// 重启后仍绑在死出口上的存量账号会在启动时被换走。
+func TestDeadExitRebindsAccountOnStartup(t *testing.T) {
+	proxyA, _ := newRecordingProxy(t)
+	proxyB, _ := newRecordingProxy(t)
+	t.Setenv("FREECODE2API_PROXIES", proxyA+"\n"+proxyB)
+	h := newHarness(t, 1)
+	acct := h.store.Accounts()[0]
+	if err := h.store.UpdateAccount(acct.ID, func(a *store.Account) bool { a.Proxy = proxyA; return true }); err != nil {
+		t.Fatalf("绑定失败: %v", err)
+	}
+	h.upstream.forbidCode = "vpn_blocked"
+	resp := h.do(t, http.MethodPost, "/v1/chat/completions",
+		`{"model":"free","messages":[{"role":"user","content":"hi"}]}`)
+	resp.Body.Close()
+
+	// 模拟重启：重建 Server（状态文件里留着死出口记录与旧绑定）。
+	New(Config{Store: h.store, Client: h.srv.Client, Version: "test"})
+	got, _ := h.store.Account(acct.ID)
+	if got.Proxy != proxyB {
+		t.Fatalf("重启后账号应已换到 %q，实际 %q", proxyB, got.Proxy)
+	}
+}
