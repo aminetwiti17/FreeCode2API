@@ -1,0 +1,32 @@
+{
+  "name": "opencode-freecode-auth",
+  "version": "0.1.0",
+  "description": "OpenCode / magpie provider plugin: freecode.sh (device flow + DPoP + per-account device identity)",
+  "type": "module",
+  "main": "./index.mjs",
+  "files": [
+    "index.mjs",
+    "src",
+    "README.md"
+  ],
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "magpie",
+    "magpie-plugin",
+    "freecode"
+  ],
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test test/"
+  },
+  "magpie": {
+    "name": "FreeCode",
+    "summary": {
+      "en": "freecode.sh as a provider: device sign-in, DPoP, per-account device identity, quota and daily voucher.",
+      "zh": "把 freecode.sh 接成提供方：设备登录、DPoP、按账号设备身份、用量卡片与每日凭证。"
+    },
+    "maxConcurrency": 3,
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTQiIGZpbGw9IiMwZjE3MmEiLz48cGF0aCBkPSJNMjAgNDRWMjBoMjJ2OEgyOXY2aDExdjhIMjl2MnoiIGZpbGw9IiMzOGJkZjgiLz48L3N2Zz4="
+  }
+}

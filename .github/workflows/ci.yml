@@ -21,3 +21,12 @@ jobs:
           GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o /tmp/fc-linux .
           GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o /tmp/fc-win.exe .
           GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -o /tmp/fc-mac .
+
+  plugin-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: node --test magpie-plugin/test/*.test.mjs

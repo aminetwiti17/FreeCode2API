@@ -274,6 +274,19 @@ internal/server     HTTP 路由、鉴权、管理接口、内嵌控制台（web/
 - 机器指纹的 `runtime.nodeVersion` 用常量 `v22.20.0`：与桌面端指纹可能不同（各自都是合法 strong 设备），上游账号的设备列表里会各占一条。
 - `x-freecode-timezone` 在 Windows 上退化为 `UTC`（不影响鉴权）。
 
+## magpie 插件（本机 magpie / OpenCode 用）
+
+仓库里的 [magpie-plugin/](magpie-plugin/) 是同一份协议的 magpie 提供方插件：设备流登录 + DPoP +
+按账号派生设备身份 + 用量卡片 + 每日凭证，装好之后 Claude Code / Codex / Gemini CLI /
+OpenCode 都能直接用 `freecode/free`。多账号与故障切换交给 magpie 自己的网关。
+
+```sh
+cd magpie-plugin && node --test test/*.test.mjs   # 插件自测（含与 Go 版指纹常量的交叉校验）
+magpie plugin add ./magpie-plugin && magpie plugin login freecode
+```
+
+本仓库的 Go 网关仍然用于服务器部署（多用户、控制台、状态持久化、JSONL 日志）。
+
 ## License
 
 MIT
